@@ -1,15 +1,21 @@
+import asyncio
 import os
 import sys
 from pathlib import Path
 
 import yaml
+from dotenv import load_dotenv
+from openai import APIError
 from pydantic import ValidationError
 
 from mini_agent.config.loader import load_config
+from mini_agent.llm.client import chat
 
 
 # 我们约定返回 0 表示成功，返回 1 表示失败。
-def main() -> int:
+async def main() -> int:
+    load_dotenv(Path(__file__).with_name(".env"))
+    
     api_key = os.getenv("MINI_AGENT_API_KEY", "").strip()
 
     if not api_key:
@@ -39,14 +45,28 @@ def main() -> int:
         print(f"配置文件读取失败：{exc}", file=sys.stderr)
         return 1
 
-    model = config.llm.model
-    base_url = config.llm.base_url
-    timeout = config.llm.timeout
 
-    print("API Key 已成功读取。")
-    print(f"模型名称：{model}")
-    print(f"接口地址：{base_url}")
-    print(f"超时时间：{timeout} 秒")
+    user_input = input("你：").strip()
+
+    if not user_input:
+        print("输入不能为空。", file=sys.stderr)
+        return 1
+
+    try:
+        answer = await chat(
+            config=config.llm,
+            api_key=api_key,
+            user_input=user_input,
+        )
+    except APIError as exc:
+        print(f"模型调用失败：{type(exc).__name__}", file=sys.stderr)
+        return 1
+
+    if not answer.strip():
+        print("模型未返回有效文本。", file=sys.stderr)
+        return 1
+
+    print(f"助手：{answer}")
 
     return 0
 
@@ -54,4 +74,4 @@ def main() -> int:
 if __name__ == "__main__":
     # 配置加载成功 → return 0 → sys.exit(0) → 执行成功
     # 配置加载失败 → return 1 → sys.exit(1) → 执行失败
-    sys.exit(main())
+    sys.exit(asyncio.run(main()))
