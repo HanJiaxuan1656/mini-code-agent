@@ -1,4 +1,4 @@
 llm:
-  model: "demo-model"
-  base_url: "https://api.example.com/v1"
+  model: "deepseek-v4.1-flash"
+  base_url: "https://ws-c7hjy2klg8ugy4cd.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
   timeout: 120

@@ -6,6 +6,7 @@ from pathlib import Path
 import yaml
 from dotenv import load_dotenv
 from openai import APIError
+from openai.types.chat import ChatCompletionMessageParam
 from pydantic import ValidationError
 
 from mini_agent.config.loader import load_config
@@ -15,7 +16,7 @@ from mini_agent.llm.client import chat
 # 我们约定返回 0 表示成功，返回 1 表示失败。
 async def main() -> int:
     load_dotenv(Path(__file__).with_name(".env"))
-    
+
     api_key = os.getenv("MINI_AGENT_API_KEY", "").strip()
 
     if not api_key:
@@ -46,27 +47,52 @@ async def main() -> int:
         return 1
 
 
-    user_input = input("你：").strip()
+    history: list[ChatCompletionMessageParam] = []
 
-    if not user_input:
-        print("输入不能为空。", file=sys.stderr)
-        return 1
+    print("Mini Coding Agent 已启动，输入 /exit 退出。")
 
-    try:
-        answer = await chat(
-            config=config.llm,
-            api_key=api_key,
-            user_input=user_input,
-        )
-    except APIError as exc:
-        print(f"模型调用失败：{type(exc).__name__}", file=sys.stderr)
-        return 1
+    while True:
+        user_input = input("\n你：").strip()
 
-    if not answer.strip():
-        print("模型未返回有效文本。", file=sys.stderr)
-        return 1
+        if user_input == "/exit":
+            break
 
-    print(f"助手：{answer}")
+        if not user_input:
+            continue
+
+        user_message: ChatCompletionMessageParam = {
+            "role": "user",
+            "content": user_input,
+        }
+
+        # 有 history 和 messages 两个列表 只有在这一轮完整跑完之后，才把整个加入history列表
+        # 假设模型超时了，最后用户的消息没有回答，如果用户重新输入，历史中就可能出现重复问题或者未完成的轮次。
+        messages = [*history, user_message]
+
+        try:
+            answer = await chat(
+                config=config.llm,
+                api_key=api_key,
+                messages=messages,
+            )
+        except APIError as exc:
+            print(
+                f"模型调用失败：{type(exc).__name__}",
+                file=sys.stderr,
+            )
+            continue
+
+        if not answer.strip():
+            print("模型未返回有效文本。", file=sys.stderr)
+            continue
+
+        history.append(user_message)
+        history.append({
+            "role": "assistant",
+            "content": answer,
+        })
+
+        print(f"助手：{answer}")
 
     return 0
 
