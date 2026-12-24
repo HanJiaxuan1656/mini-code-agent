@@ -36,39 +36,56 @@ def check_finish_reason(finish_reason: str | None) -> None:
         f"暂不支持的模型结束原因：{finish_reason}"
     )
 
-async def chat(
-    config: LLMConfig,
-    api_key: str,
-    messages: list[ChatCompletionMessageParam],
-) -> str:
-    async with AsyncOpenAI(
-        api_key=api_key,
-        base_url=config.base_url,
-        timeout=config.timeout,
-    ) as client:
-        response = await client.chat.completions.create(
-            model=config.model,
+class LLMClient:
+    """统一管理大模型客户端，支持流式和非流式调用。"""
+
+    def __init__(self, config: LLMConfig, api_key: str):
+        # 保存模型配置，供不同的请求方法复用
+        self.config = config
+
+        # 整个客户端生命周期内只初始化一次 SDK 实例
+        self._client = AsyncOpenAI(
+            api_key=api_key,
+            base_url=config.base_url,
+            timeout=config.timeout,
+        )
+
+    async def close(self) -> None:
+        """关闭客户端并释放底层 HTTP 连接池资源。"""
+        await self._client.close()
+
+    async def chat(
+            self,
+            messages: list[ChatCompletionMessageParam],
+    ) -> str:
+        """非流式调用模型，等待完整回答。"""
+
+        response = await self._client.chat.completions.create(
+            model=self.config.model,
             messages=messages,
         )
 
-        return response.choices[0].message.content or ""
+        # 防止模型服务返回空候选列表，导致下标越界
+        if not response.choices:
+            raise IncompleteResponseError("模型未返回任何候选回答。")
 
-async def chat_stream(
-    config: LLMConfig,
-    api_key: str,
-    messages: list[ChatCompletionMessageParam],
-) -> AsyncIterator[str]:
-    """流式调用模型，逐段返回增量文本。"""
+        # 非流式响应同样需要检查生成结束原因
+        choice = response.choices[0]
+        check_finish_reason(choice.finish_reason)
 
-    async with AsyncOpenAI(
-        api_key=api_key,
-        base_url=config.base_url,
-        timeout=config.timeout,
-    ) as client:
-        stream = await client.chat.completions.create(
-            model=config.model,
+        return choice.message.content or ""
+
+    async def chat_stream(
+            self,
+            messages: list[ChatCompletionMessageParam],
+    ) -> AsyncIterator[str]:
+        """流式调用模型，逐段返回增量文本。"""
+
+        # 复用已经创建的客户端及其底层连接池
+        stream = await self._client.chat.completions.create(
+            model=self.config.model,
             messages=messages,
-            stream=True,  # 开启流式响应
+            stream=True,
         )
 
         # 记录模型最终的结束原因，默认尚未收到结束标志
