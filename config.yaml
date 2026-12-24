@@ -2,3 +2,7 @@ llm:
   model: "deepseek-v4.1-flash"
   base_url: "https://ws-c7hjy2klg8ugy4cd.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
   timeout: 120
+  total_timeout: 300
+  max_retries: 3
+  retry_base_delay: 1.0
+  retry_max_delay: 30.0

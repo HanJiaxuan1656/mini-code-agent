@@ -1,39 +1,90 @@
 import asyncio
 import sys
 
-from openai import APIError
 from openai.types.chat import ChatCompletionMessageParam
 
 from mini_agent.llm.client import LLMClient
-from mini_agent.llm.exceptions import IncompleteResponseError
+from mini_agent.llm.exceptions import IncompleteResponseError, LLMError
+from mini_agent.llm.schemas import (
+    ChatResult,
+    StreamFinished,
+    TextDelta,
+    TokenUsage,
+)
+from mini_agent.llm.usage import SessionUsage
 
+def print_usage(
+    usage: TokenUsage | None,
+    stats: SessionUsage,
+) -> None:
+    """在终端展示本轮模型调用的 Token 用量。"""
+
+    # 本轮成功响应的 Token 用量
+    if usage is None:
+        token_info = "Token 用量未知"
+    else:
+        token_info = (
+            f"输入 {usage.input_tokens} | "
+            f"输出 {usage.output_tokens} | "
+            f"总计 {usage.total_tokens}"
+        )
+
+    print(f"[本轮] {token_info} | 耗时 {stats.last_duration:.2f}s")
+
+    # 当前会话的累计统计
+    print(
+        f"[会话] 请求 {stats.request_count} 次 | "
+        f"重试 {stats.retry_count} 次 | "
+        f"已知 Token {stats.total_tokens} | "
+        f"累计耗时 {stats.total_duration:.2f}s"
+    )
+
+    # 明确提示统计数据可能不完整
+    if stats.unknown_usage_count > 0:
+        print(
+            f"[提示] 存在 {stats.unknown_usage_count} 次请求未获取 Token 用量"
+        )
 
 # 承担终端文本展示的职责
 # 异步函数，generate_answer(...) 返回协程对象，await generate_answer(...) 等这个协程执行完成后，拿到它 return 的值
 async def generate_answer(
     client: LLMClient,
     messages: list[ChatCompletionMessageParam],
-) -> str:
+) -> ChatResult:
     """执行一轮流式生成，实时展示文本并返回完整回答。"""
 
     chunks: list[str] = []
+    # 保存流式结束事件，后续从中提取用量和结束原因
+    finished: StreamFinished | None = None
 
     print("助手：", end="", flush=True)
 
     try:
-        # 复用外部传入的客户端，逐段接收模型回答
-        async for text in client.chat_stream(messages):
-            # 每收到一段文本就立即显示
-            print(text, end="", flush=True)
+        async for event in client.chat_stream(messages):
 
-            # 暂存文本片段，生成结束后再拼接
-            chunks.append(text)
+            if isinstance(event, TextDelta):
+                # 文本事件：立即打印，并保存完整回答所需的片段
+                print(event.content, end="", flush=True)
+                chunks.append(event.content)
+
+            elif isinstance(event, StreamFinished):
+                # 结束事件：保存本轮的结束原因和 Token 用量
+                finished = event
 
     finally:
         # 正常完成、请求异常或用户中断时都进行换行
         print()
 
-    return "".join(chunks)
+    # 防御性检查：只有收到结束事件才能认为本轮完成
+    if finished is None:
+        raise IncompleteResponseError("未收到完整的流式结束事件。")
+
+    # 将流式文本和结束事件组装为统一的模型响应
+    return ChatResult(
+        content="".join(chunks),
+        finish_reason=finished.finish_reason,
+        usage=finished.usage,
+    )
 
 
 def run_cli(
@@ -70,7 +121,7 @@ def run_cli(
 
         try:
             # 每轮创建独立的生成任务，但共享同一个模型客户端
-            answer = runner.run(
+            result = runner.run(
                 generate_answer(
                     client=client,
                     messages=messages,
@@ -87,22 +138,26 @@ def run_cli(
             print(f"[回答未完成] {exc}", file=sys.stderr)
             continue
 
-        except APIError as exc:
-            # 模型请求失败，保留之前的完整对话
-            print(
-                f"模型调用失败：{type(exc).__name__}",
-                file=sys.stderr,
-            )
+
+        except LLMError as exc:
+
+            # 统一处理模型模块异常，保持已有对话历史不变
+            print(f"[模型错误] {exc}", file=sys.stderr)
             continue
 
-        if not answer.strip():
+        # 展示本轮实际获取到的 Token 用量
+        # 同时展示本轮响应和客户端累计统计
+        print_usage(result.usage, client.usage)
+
+        if not result.content.strip():
             print("模型未返回有效文本。", file=sys.stderr)
             continue
 
+        # 历史消息只保存对话正文，不保存 Token 用量等统计信息
         history.append(user_message)
         history.append({
             "role": "assistant",
-            "content": answer,
+            "content": result.content,
         })
 
     return 0
