@@ -1,9 +1,14 @@
+from openai.types.chat import (
+    ChatCompletionFunctionToolParam,
+    ChatCompletionToolUnionParam,
+)
+
 from typing import Final
 
 
 # 提供给模型的工具描述。
 # workspace 不暴露给模型，由 Agent 程序统一控制。
-READ_FILE_TOOL: Final[dict[str, object]] = {
+READ_FILE_TOOL: Final[ChatCompletionFunctionToolParam] = {
     "type": "function",
     "function": {
         "name": "read_file",
@@ -28,6 +33,6 @@ READ_FILE_TOOL: Final[dict[str, object]] = {
 
 # 当前可以提供给模型的全部工具。
 # 后续新增工具时，在这里继续加入对应定义。
-TOOL_DEFINITIONS: Final[list[dict[str, object]]] = [
+TOOL_DEFINITIONS: Final[list[ChatCompletionToolUnionParam]] = [
     READ_FILE_TOOL,
 ]

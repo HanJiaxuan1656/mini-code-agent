@@ -84,6 +84,7 @@ async def generate_answer(
         content="".join(chunks),
         finish_reason=finished.finish_reason,
         usage=finished.usage,
+        tool_calls=finished.tool_calls,
     )
 
 

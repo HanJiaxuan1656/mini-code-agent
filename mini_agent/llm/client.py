@@ -12,9 +12,13 @@ from openai import (
     InternalServerError,
     PermissionDeniedError,
     RateLimitError,
+    omit,
 )
 from openai.types import CompletionUsage
-from openai.types.chat import ChatCompletionMessageParam
+from openai.types.chat import (
+    ChatCompletionMessageParam,
+    ChatCompletionToolUnionParam,
+)
 
 from mini_agent.config.schemas import LLMConfig
 from mini_agent.llm.exceptions import (
@@ -36,8 +40,13 @@ from mini_agent.llm.schemas import (
     StreamFinished,
     TextDelta,
     TokenUsage,
+    ToolCall,
 )
 from mini_agent.llm.usage import AttemptUsage, SessionUsage
+from mini_agent.llm.tool_calls import (
+    ToolCallAccumulator,
+    parse_tool_calls,
+)
 
 @asynccontextmanager
 async def enforce_total_timeout(seconds: int) -> AsyncIterator[None]:
@@ -141,32 +150,43 @@ def translate_llm_errors() -> Iterator[None]:
             f"模型请求失败：{type(exc).__name__}"
         ) from exc
 
-def check_finish_reason(finish_reason: str | None) -> None:
-    """检查模型是否正常完成本次文本生成。"""
+def check_finish_reason(
+    finish_reason: str | None,
+    tool_calls: tuple[ToolCall, ...] = (),
+) -> None:
+    """检查模型是否正常完成文本生成或工具调用。"""
 
-    # 正常生成结束
+    # 正常文本生成结束
     if finish_reason == "stop":
+        if tool_calls:
+            raise IncompleteResponseError(
+                "模型返回了工具调用，但结束标志为 stop。"
+            )
         return
 
-    # 达到最大生成长度，回答可能不完整
+    # 模型请求执行工具
+    if finish_reason == "tool_calls":
+        if not tool_calls:
+            raise IncompleteResponseError(
+                "模型要求调用工具，但未返回工具调用信息。"
+            )
+        return
+
     if finish_reason == "length":
         raise IncompleteResponseError(
             "模型达到生成长度限制，回答被截断。"
         )
 
-    # 模型输出受到内容过滤
     if finish_reason == "content_filter":
         raise IncompleteResponseError(
             "模型输出受到内容过滤。"
         )
 
-    # 数据流已经结束，但没有收到明确的结束标志
     if finish_reason is None:
         raise IncompleteResponseError(
             "数据流提前结束，未收到模型结束标志。"
         )
 
-    # 当前阶段只支持文本生成，后续再处理工具调用
     raise IncompleteResponseError(
         f"暂不支持的模型结束原因：{finish_reason}"
     )
@@ -219,6 +239,8 @@ class LLMClient:
     async def chat(
             self,
             messages: list[ChatCompletionMessageParam],
+            *,
+            tools: list[ChatCompletionToolUnionParam] | None = None,
     ) -> ChatResult:
         """非流式调用模型，等待完整回答。"""
 
@@ -239,6 +261,8 @@ class LLMClient:
                             response = await self._client.chat.completions.create(
                                 model=self.config.model,
                                 messages=messages,
+                                # 未提供工具时，省略该请求字段
+                                tools=tools or omit,
                             )
 
                         # 请求成功后保存 SDK 返回的实际用量
@@ -271,78 +295,89 @@ class LLMClient:
 
         # 非流式响应同样需要检查生成结束原因
         choice = response.choices[0]
-        check_finish_reason(choice.finish_reason)
 
-        # 将第三方 SDK 的响应转换为项目统一的响应对象
+        # 将 SDK 的工具调用转换为内部数据结构
+        tool_calls = parse_tool_calls(choice.message.tool_calls)
+
+        # 同时检查结束标志和工具调用信息
+        check_finish_reason(choice.finish_reason, tool_calls)
+
         return ChatResult(
             content=choice.message.content or "",
             finish_reason=choice.finish_reason,
             usage=attempt.usage,
+            tool_calls=tool_calls,
         )
 
     async def _stream_once(
-            self,
-            messages: list[ChatCompletionMessageParam],
-            attempt: AttemptUsage,
+        self,
+        messages: list[ChatCompletionMessageParam],
+        attempt: AttemptUsage,
+        *,
+        tools: list[ChatCompletionToolUnionParam] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        """执行一次流式模型请求，负责响应解析与完整性校验。"""
+        """执行一次流式模型请求，解析文本和工具调用。"""
 
-        # 同时保护请求建立阶段和流式数据读取阶段
+        # 每次请求独立收集工具调用，避免重试时混入上次的片段
+        accumulator = ToolCallAccumulator()
+
         with translate_llm_errors():
-            # 复用已经创建的客户端及其底层连接池
             stream = await self._client.chat.completions.create(
                 model=self.config.model,
                 messages=messages,
+                tools=tools or omit,
                 stream=True,
-                # 请求服务端在流式响应中返回 Token 用量
                 stream_options={"include_usage": True},
             )
 
-            # 记录模型最终的结束原因，默认尚未收到结束标志
             finish_reason: str | None = None
 
-            # 确保流读取结束或发生异常时释放响应资源
             async with stream:
                 async for chunk in stream:
-                    # Usage 可能位于独立的空 choices 数据块中
-                    # 必须在跳过空 choices 之前提取
+
+                    # Token 用量可能位于独立的数据块中
                     if chunk.usage is not None:
-                        # 收到用量后立即保存，避免后续异常导致统计丢失
                         attempt.usage = parse_usage(chunk.usage)
 
-                    # 部分数据块可能只包含用量统计等信息
                     if not chunk.choices:
                         continue
 
                     choice = chunk.choices[0]
 
-                    # 结束原因可能出现在没有正文的最后一个数据块中
                     if choice.finish_reason is not None:
                         finish_reason = choice.finish_reason
 
-                    # 提取本次响应新增的文本
+                    # 收集工具调用片段，暂时不执行
+                    if choice.delta.tool_calls:
+                        for delta in choice.delta.tool_calls:
+                            accumulator.add(delta)
+
+                    # 文本内容仍然实时交付给调用方
                     content = choice.delta.content
 
-                    # 跳过角色信息、空文本等非正文数据
                     if content:
-                        # 将原始字符串包装为增量文本事件
                         yield TextDelta(content=content)
 
-        # 确认模型正常结束，异常时不会产生结束事件
-        check_finish_reason(finish_reason)
+        # 所有流式片段接收完成后，组装工具调用
+        tool_calls = accumulator.finish()
 
-        # 当前完整性校验通过后，结束原因一定为 stop
+        # 检查本次生成是否正常结束
+        check_finish_reason(finish_reason, tool_calls)
+
         assert finish_reason is not None
 
-        # 在所有数据块读取完成后，统一发送结束事件
+        # 将完整工具调用随结束事件一起交付
         yield StreamFinished(
             finish_reason=finish_reason,
             usage=attempt.usage,
+            tool_calls=tool_calls,
         )
 
     async def chat_stream(
         self,
         messages: list[ChatCompletionMessageParam],
+        *,
+        tools: list[ChatCompletionToolUnionParam] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """流式调用模型，支持总超时控制和有限次数的自动重试。"""
 
@@ -362,7 +397,11 @@ class LLMClient:
                             is_retry=retry_count > 0,
                     ) as attempt:
 
-                        async for event in self._stream_once(messages, attempt):
+                        async for event in self._stream_once(
+                                messages,
+                                attempt,
+                                tools=tools,
+                        ):
 
                             # 已经输出正文后禁止自动重试
                             if isinstance(event, TextDelta):
