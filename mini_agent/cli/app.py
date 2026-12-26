@@ -1,25 +1,22 @@
 import asyncio
 import sys
+from pathlib import Path
 
 from openai.types.chat import ChatCompletionMessageParam
 
+from mini_agent.agent.loop import MaxStepsExceededError, run_agent
 from mini_agent.llm.client import LLMClient
 from mini_agent.llm.exceptions import IncompleteResponseError, LLMError
-from mini_agent.llm.schemas import (
-    ChatResult,
-    StreamFinished,
-    TextDelta,
-    TokenUsage,
-)
+from mini_agent.llm.schemas import TokenUsage
 from mini_agent.llm.usage import SessionUsage
 
 def print_usage(
+    step: int,
     usage: TokenUsage | None,
     stats: SessionUsage,
 ) -> None:
-    """在终端展示本轮模型调用的 Token 用量。"""
+    """展示当前决策步骤的用量和整个会话的累计用量。"""
 
-    # 本轮成功响应的 Token 用量
     if usage is None:
         token_info = "Token 用量未知"
     else:
@@ -29,9 +26,11 @@ def print_usage(
             f"总计 {usage.total_tokens}"
         )
 
-    print(f"[本轮] {token_info} | 耗时 {stats.last_duration:.2f}s")
+    print(
+        f"[步骤 {step}] {token_info} | "
+        f"耗时 {stats.last_duration:.2f}s"
+    )
 
-    # 当前会话的累计统计
     print(
         f"[会话] 请求 {stats.request_count} 次 | "
         f"重试 {stats.retry_count} 次 | "
@@ -39,69 +38,71 @@ def print_usage(
         f"累计耗时 {stats.total_duration:.2f}s"
     )
 
-    # 明确提示统计数据可能不完整
     if stats.unknown_usage_count > 0:
         print(
-            f"[提示] 存在 {stats.unknown_usage_count} 次请求未获取 Token 用量"
+            f"[提示] 存在 {stats.unknown_usage_count} 次请求"
+            "未获取 Token 用量"
         )
 
 # 承担终端文本展示的职责
-# 异步函数，generate_answer(...) 返回协程对象，await generate_answer(...) 等这个协程执行完成后，拿到它 return 的值
-async def generate_answer(
-    client: LLMClient,
-    messages: list[ChatCompletionMessageParam],
-) -> ChatResult:
-    """执行一轮流式生成，实时展示文本并返回完整回答。"""
-
-    chunks: list[str] = []
-    # 保存流式结束事件，后续从中提取用量和结束原因
-    finished: StreamFinished | None = None
-
-    print("助手：", end="", flush=True)
-
-    try:
-        async for event in client.chat_stream(messages):
-
-            if isinstance(event, TextDelta):
-                # 文本事件：立即打印，并保存完整回答所需的片段
-                print(event.content, end="", flush=True)
-                chunks.append(event.content)
-
-            elif isinstance(event, StreamFinished):
-                # 结束事件：保存本轮的结束原因和 Token 用量
-                finished = event
-
-    finally:
-        # 正常完成、请求异常或用户中断时都进行换行
-        print()
-
-    # 防御性检查：只有收到结束事件才能认为本轮完成
-    if finished is None:
-        raise IncompleteResponseError("未收到完整的流式结束事件。")
-
-    # 将流式文本和结束事件组装为统一的模型响应
-    return ChatResult(
-        content="".join(chunks),
-        finish_reason=finished.finish_reason,
-        usage=finished.usage,
-        tool_calls=finished.tool_calls,
-    )
-
-
 def run_cli(
     runner: asyncio.Runner,
     client: LLMClient,
+    *,
+    workspace: Path | None,
 ) -> int:
     """启动终端对话循环，维护当前会话的消息历史。"""
+
     history: list[ChatCompletionMessageParam] = []
 
     print("Mini Coding Agent 已启动，输入 /exit 退出。")
 
+    if workspace is None:
+        print("[模式] 普通对话，未启用文件工具。")
+    else:
+        print(f"[工作区] {workspace}")
+        print("[模式] Agent，已启用只读文件工具。")
+
+    # 标记当前模型步骤是否已经输出过正文
+    has_text = False
+
+    def on_text(content: str) -> None:
+        """实时展示模型返回的文本片段。"""
+
+        nonlocal has_text  # # ← 声明要改的是外层那个 has_text 而不是在里面又建一个局部变量
+
+        # 第一个文本片段到达时再打印前缀
+        if not has_text:
+            print("助手：", end="", flush=True)
+            has_text = True
+
+        print(content, end="", flush=True)
+
+    def on_step_finished(
+        step: int,
+        usage: TokenUsage | None,
+    ) -> None:
+        """一次模型决策完成后，展示用量统计。"""
+
+        nonlocal has_text
+
+        if has_text:
+            print()
+
+        has_text = False
+
+        print_usage(step, usage, client.usage)
+
+    def on_tool(name: str) -> None:
+        """展示 Agent 即将执行的工具。"""
+
+        print(f"[工具调用] {name}")
+
     while True:
         try:
             user_input = input("\n你：").strip()
+
         except (KeyboardInterrupt, EOFError):
-            # 等待输入时按 Ctrl+C 或遇到输入流结束，正常退出程序
             print("\n已退出 Mini Coding Agent。")
             break
 
@@ -116,49 +117,43 @@ def run_cli(
             "content": user_input,
         }
 
-        # 有 history 和 messages 两个列表 只有在这一轮完整跑完之后，才把整个加入history列表
-        # 假设模型超时了，最后用户的消息没有回答，如果用户重新输入，历史中就可能出现重复问题或者未完成的轮次。
+        # 本轮使用独立的临时消息列表
         messages = [*history, user_message]
 
         try:
-            # 每轮创建独立的生成任务，但共享同一个模型客户端
-            result = runner.run(
-                generate_answer(
+            # 执行完整的 Agent Loop
+            runner.run(
+                run_agent(
                     client=client,
                     messages=messages,
+                    workspace=workspace,
+                    on_text=on_text,
+                    on_step_finished=on_step_finished,
+                    on_tool=on_tool,
                 )
             )
 
         except KeyboardInterrupt:
-            # 取消本轮生成，跳过历史消息更新
-            print("[已停止本轮生成]")
+            print("\n[已停止本轮任务]")
+            continue
+
+        except MaxStepsExceededError as exc:
+            print(f"\n[步数限制] {exc}", file=sys.stderr)
             continue
 
         except IncompleteResponseError as exc:
-            # 保留终端中已经显示的内容，但不将残缺回答写入历史
-            print(f"[回答未完成] {exc}", file=sys.stderr)
+            print(f"\n[回答未完成] {exc}", file=sys.stderr)
             continue
-
 
         except LLMError as exc:
-
-            # 统一处理模型模块异常，保持已有对话历史不变
-            print(f"[模型错误] {exc}", file=sys.stderr)
+            print(f"\n[模型错误] {exc}", file=sys.stderr)
             continue
 
-        # 展示本轮实际获取到的 Token 用量
-        # 同时展示本轮响应和客户端累计统计
-        print_usage(result.usage, client.usage)
+        finally:
+            # 避免中断或异常影响下一轮的文本展示
+            has_text = False
 
-        if not result.content.strip():
-            print("模型未返回有效文本。", file=sys.stderr)
-            continue
-
-        # 历史消息只保存对话正文，不保存 Token 用量等统计信息
-        history.append(user_message)
-        history.append({
-            "role": "assistant",
-            "content": result.content,
-        })
+        # 只有整个 Agent Loop 成功结束，才更新正式历史
+        history = messages
 
     return 0
