@@ -1,15 +1,19 @@
 import asyncio
 import json
+from unittest.mock import Mock
 
 import httpx2
 import pytest
+from openai.types.chat import ChatCompletionMessageFunctionToolCall
 
+from mini_agent.agent.loop import run_agent
 from mini_agent.agent.messages import build_assistant_message
 from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.config.schemas import LLMConfig
 from mini_agent.llm.client import LLMClient, check_finish_reason
 from mini_agent.llm.exceptions import IncompleteResponseError
 from mini_agent.llm.schemas import StreamFinished, ToolCall
+from mini_agent.llm.tool_calls import parse_tool_calls
 from mini_agent.tools.definitions import TOOL_DEFINITIONS
 
 
@@ -67,6 +71,17 @@ def test_read_file_round_trip(monkeypatch, tmp_path):
     asyncio.run(run())
 
 
+def tool_stream_response(events):
+    """将增量片段编码成 SDK 能直接读取的 SSE 流，最后发送结束标志。"""
+    data = ""
+    for delta in [*events, {}]:
+        choice = {"index": 0, "delta": delta, "finish_reason": None if delta else "tool_calls"}
+        data += "data: " + json.dumps({"choices": [choice]}) + "\n\n"
+    return httpx2.Response(
+        200, headers={"content-type": "text/event-stream"}, content=data + "data: [DONE]\n\n"
+    )
+
+
 def test_stream_keeps_interleaved_arguments_separate(monkeypatch):
     def respond(body):
         assert body["stream"] and body["tools"] == TOOL_DEFINITIONS
@@ -78,12 +93,7 @@ def test_stream_keeps_interleaved_arguments_separate(monkeypatch):
                 delta.update(id=f"c{index}", type="function")
                 delta["function"]["name"] = "read_file"
             events.append({"tool_calls": [delta]})
-        data = ""
-        for delta in [*events, {}]:
-            choice = {"index": 0, "delta": delta, "finish_reason": None if delta else "tool_calls"}
-            data += "data: " + json.dumps({"choices": [choice]}) + "\n\n"
-        return httpx2.Response(200, headers={"content-type": "text/event-stream"},
-                              content=data + "data: [DONE]\n\n")
+        return tool_stream_response(events)
 
     async def run():
         client = offline_client(monkeypatch, respond)
@@ -98,6 +108,54 @@ def test_stream_keeps_interleaved_arguments_separate(monkeypatch):
             await client.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(("second", "reason"), [
+    ({"index": 0, "id": "different"}, "冲突的 ID"),
+    ({"index": 0, "function": {"name": "other"}}, "冲突的工具名称"),
+    ({"index": 1, "id": "c1", "function": {"name": "read_file", "arguments": "{}"}}, "重复"),
+])
+def test_invalid_stream_stops_before_any_tool_runs(second, reason, monkeypatch, tmp_path):
+    # 即使第一个调用已经收齐，也必须等整批通过校验后才能执行。
+    first = {
+        "index": 0, "id": "c1", "type": "function",
+        "function": {"name": "read_file", "arguments": '{"path":"note.txt"}'},
+    }
+    execute = Mock(side_effect=AssertionError("异常响应不应触发工具执行"))
+    monkeypatch.setattr("mini_agent.agent.loop.execute_tool_call", execute)
+    messages = [{"role": "user", "content": "读取文件"}]
+
+    def respond(body):
+        return tool_stream_response([{"tool_calls": [first]}, {"tool_calls": [second]}])
+
+    async def run():
+        client = offline_client(monkeypatch, respond)
+        try:
+            with pytest.raises(IncompleteResponseError, match=reason):
+                await run_agent(client, messages, workspace=tmp_path)
+        finally:
+            await client.close()
+
+    asyncio.run(run())
+    execute.assert_not_called()
+    assert len(messages) == 1
+
+
+@pytest.mark.parametrize(("call_id", "name", "reason"), [
+    ("c1", "read_file", "重复"),
+    ("  ", "read_file", "缺少有效"),
+    ("c2", "  ", "缺少有效"),
+])
+def test_non_streaming_rejects_ambiguous_calls(call_id, name, reason):
+    # 非流式入口直接接收完整的 SDK 对象，也要拒绝重复 ID 和纯空白字段。
+    def make_call(identifier, tool_name):
+        return ChatCompletionMessageFunctionToolCall.model_validate({
+            "id": identifier, "type": "function",
+            "function": {"name": tool_name, "arguments": '{"path":"note.txt"}'},
+        })
+
+    with pytest.raises(IncompleteResponseError, match=reason):
+        parse_tool_calls([make_call("c1", "read_file"), make_call(call_id, name)])
 
 
 def test_model_cannot_override_workspace(tmp_path):

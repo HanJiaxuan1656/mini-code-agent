@@ -62,6 +62,47 @@ def test_last_step_can_answer_with_file_content(tmp_path):
     assert messages[3]["content"] == "蓝色"
 
 
+def test_multiple_tool_calls_and_error_recovery(tmp_path):
+    """首个文件名写错，同批调用继续执行，下一步用新 ID 修正文件名。"""
+    (tmp_path / "README.md").write_text("Python 项目", encoding="utf-8")
+    (tmp_path / "requirements.txt").write_text("fastapi", encoding="utf-8")
+
+    # 第一次决策同时发起两次读取。故意把失败的调用放在前面，
+    # 以便发现执行器遇到错误后提前退出、遗漏第二个结果的问题。
+    first = StreamFinished("tool_calls", tool_calls=(
+        ToolCall("c1", "read_file", '{"path":"requirement.txt"}'),
+        ToolCall("c2", "read_file", '{"path":"README.md"}'),
+    ))
+    # 修正路径是预设的模型行为。文件读取、错误转换、消息组装由真实代码完成。
+    correction = StreamFinished("tool_calls", tool_calls=(
+        ToolCall("c3", "read_file", '{"path":"requirements.txt"}'),
+    ))
+    client = ScriptedClient([first], [correction], [TextDelta("使用 FastAPI。"), STOP])
+    messages = [{"role": "user", "content": "读取 README.md 和 requirements.txt。"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, max_steps=3))
+
+    # 对比每次请求的快照，确认同批的两个结果都在第二次请求之前写入。
+    assert len(client.requests) == 3
+    second_request, _ = client.requests[1]
+    assert [m["role"] for m in second_request] == ["user", "assistant", "tool", "tool"]
+    assert [c["id"] for c in second_request[1]["tool_calls"]] == ["c1", "c2"]
+    assert second_request[2]["tool_call_id"] == "c1"
+    assert "不存在" in second_request[2]["content"]
+    assert second_request[3] == {
+        "role": "tool", "tool_call_id": "c2", "content": "Python 项目",
+    }
+
+    # 已有的失败记录仍然保留，修正后的调用和结果追加在后面。
+    third_request, _ = client.requests[2]
+    assert third_request[:4] == second_request
+    assert third_request[4]["role"] == "assistant"
+    assert [c["id"] for c in third_request[4]["tool_calls"]] == ["c3"]
+    assert third_request[5] == {"role": "tool", "tool_call_id": "c3", "content": "fastapi"}
+    assert len(third_request) == 6
+    assert messages == [*third_request, {"role": "assistant", "content": "使用 FastAPI。"}]
+    assert client.usage.retry_count == 0
+
+
 def test_last_step_stops_before_executing_another_tool(tmp_path, monkeypatch):
     executed = []
 
