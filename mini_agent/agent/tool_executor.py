@@ -2,11 +2,10 @@ from pathlib import Path
 
 from openai.types.chat import ChatCompletionToolMessageParam
 
-from mini_agent.llm.schemas import ToolCall
-from mini_agent.tools.arguments import parse_tool_arguments
-from mini_agent.tools.exceptions import ToolError, ToolInputError
-from mini_agent.tools.read_file import read_file
 from mini_agent.agent.events import AgentEvents
+from mini_agent.llm.schemas import ToolCall
+from mini_agent.tools.definitions import TOOL_REGISTRY
+from mini_agent.tools.exceptions import ToolError
 
 
 def execute_tool_call(
@@ -15,44 +14,51 @@ def execute_tool_call(
     workspace: Path,
     events: AgentEvents | None = None,
 ) -> ChatCompletionToolMessageParam:
-    """执行工具，将状态通知调用方，将协议消息返回给模型。"""
+    """通过工具注册表执行模型请求的工具调用。"""
 
+    # 离线调用可以省略展示对象。默认的事件方法留空，后面仍可统一发送通知。
     if events is None:
         events = AgentEvents()
 
     try:
-        # 将模型返回的 JSON 字符串解析为 Python 字典
-        arguments = parse_tool_arguments(call.arguments)
+        # prepare() 返回已校验的工具实例。校验失败会直接跳到 except，
+        # 因此这次调用会有失败通知，但不会触发开始通知或执行文件操作。
+        tool = TOOL_REGISTRY.prepare(
+            name=call.name,
+            arguments=call.arguments,
+        )
 
-        # 当前只允许调用已经实现的 read_file 工具
-        if call.name != "read_file":
-            raise ToolInputError(f"未知工具：{call.name}")
+        # CLI 只接收工具选出的摘要，例如文件路径。完整参数留给工具实例。
+        events.on_tool_started(
+            call.name,
+            tool.summary(),
+        )
 
-        # 只允许模型提供 path 参数，拒绝缺失或额外的参数
-        if set(arguments) != {"path"}:
-            raise ToolInputError(
-                "read_file 工具只接受一个 path 参数。"
-            )
-
-        path = arguments["path"]
-
-        # 检查参数类型，防止错误类型进入实际工具函数
-        if not isinstance(path, str):
-            raise ToolInputError("path 参数必须是字符串。")
-
-        # 只传递通过类型检查的路径，不把文件正文交给展示层。
-        events.on_tool_started(call.name, path)
-        content = read_file(path, workspace=workspace)
+        # 实例已经保存本次调用的参数，执行器只需额外提供工作区。
+        content = tool.execute(
+            workspace=workspace,
+        )
 
     except ToolError as exc:
-        # 参数校验失败时也会走到这里，可能没有对应的开始通知。
+        # 同一条可预期的错误有两个接收方。CLI 展示失败原因，
+        # 模型在下一步收到带调用 ID 的工具消息，可以据此调整请求。
         error = str(exc)
-        events.on_tool_finished(call.name, error)
+
+        events.on_tool_finished(
+            call.name,
+            error,
+        )
+
         content = f"工具执行失败：{error}"
 
     else:
-        events.on_tool_finished(call.name, None)
+        # try 正常结束才报告成功。即使读到的文件正文含有“失败”字样也不影响判断。
+        events.on_tool_finished(
+            call.name,
+            None,
+        )
 
+    # 同一步可能多次调用同名工具，模型用 tool_call_id 匹配每个请求与结果。
     return {
         "role": "tool",
         "tool_call_id": call.id,

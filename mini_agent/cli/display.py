@@ -264,30 +264,34 @@ class TurnDisplay(AgentEvents):
         )
 
     def on_tool_started(
-        self,
-        name: str,
-        path: str,
+            self,
+            name: str,
+            summary: str,
     ) -> None:
-        """展示工具名称和经过筛选的参数。"""
+        """展示工具名称和工具提供的参数摘要。"""
 
+        # 终端展示名称可以与实际工具名称不同
         label = "Read" if name == "read_file" else _brief(name)
 
-        # 用 Text 拼接不同样式的文本
         line = Text()
 
         line.append("● ", style="bold blue")
         line.append(label, style="bold")
-        line.append(f"({_brief(path)})")
+
+        # 部分工具可能没有需要展示的参数
+        if summary:
+            line.append(f"({_brief(summary)})")
 
         self.console.print(line)
 
     def on_tool_finished(
-        self,
-        name: str,
-        error: str | None,
+            self,
+            name: str,
+            error: str | None,
     ) -> None:
         """展示工具执行结果。"""
 
+        # 按返回结果的次数统计。参数校验失败也会产生一次结果，但可能没有开始通知。
         self.tool_count += 1
 
         if error is not None:
@@ -298,7 +302,7 @@ class TurnDisplay(AgentEvents):
             )
         else:
             self.console.print(
-                "  └─ 读取成功",
+                "  └─ 执行成功",
                 style="green",
             )
 

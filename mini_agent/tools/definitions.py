@@ -1,38 +1,19 @@
-from openai.types.chat import (
-    ChatCompletionFunctionToolParam,
-    ChatCompletionToolUnionParam,
-)
-
 from typing import Final
 
+from openai.types.chat import ChatCompletionToolUnionParam
 
-# 提供给模型的工具描述。
-# workspace 不暴露给模型，由 Agent 程序统一控制。
-READ_FILE_TOOL: Final[ChatCompletionFunctionToolParam] = {
-    "type": "function",
-    "function": {
-        "name": "read_file",
-        "description": (
-            "读取工作区内的 UTF-8 文本文件。"
-            "path 必须是相对于工作区根目录的相对路径。"
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "path": {
-                    "type": "string",
-                    "description": "相对于工作区根目录的文件路径。",
-                },
-            },
-            "required": ["path"],
-            "additionalProperties": False,
-        },
-    },
-}
+from mini_agent.tools.read_file import ReadFileTool
+from mini_agent.tools.registry import ToolRegistry
 
 
-# 当前可以提供给模型的全部工具。
-# 后续新增工具时，在这里继续加入对应定义。
-TOOL_DEFINITIONS: Final[list[ChatCompletionToolUnionParam]] = [
-    READ_FILE_TOOL,
-]
+# 在这里集中注册程序允许调用的工具类。启动时无需知道任何一次调用的具体参数。
+TOOL_REGISTRY: Final = ToolRegistry(
+    ReadFileTool,
+)
+
+
+# 导入本模块时生成一次工具定义。Agent Loop 在启用工作区时将这份列表发给模型。
+# 列表是生成时的快照，后续修改注册表不会自动更新它。
+TOOL_DEFINITIONS: Final[list[ChatCompletionToolUnionParam]] = (
+    TOOL_REGISTRY.definitions()
+)

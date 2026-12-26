@@ -118,7 +118,7 @@ def test_cli_summarizes_each_turn_and_handles_usage_locally(tmp_path, monkeypatc
 
     out = capsys.readouterr().out
     assert "offline-model" in out and "Agent · 只读" in out
-    assert out.index("Read(note.txt)") < out.index("读取成功") < out.index("● 已读")
+    assert out.index("Read(note.txt)") < out.index("执行成功") < out.index("● 已读")
     assert "read_file 失败" not in out and "[步骤 " not in out
     assert out.count(" 步 · ") == 2
     assert "2 步 · 1 次工具调用 · 35 Tokens" in out
@@ -142,7 +142,7 @@ def test_verbose_shows_steps_tool_failure_and_missing_usage(tmp_path, monkeypatc
 
     out = capsys.readouterr().out
     assert "[步骤 1] finish_reason=tool_calls" in out
-    assert "read_file 失败" in out and "读取成功" not in out
+    assert "read_file 失败" in out and "执行成功" not in out
     assert "[步骤 2] finish_reason=stop" in out
     assert out.count(" 步 · ") == 1
     assert "1 次工具调用 · 已知 7 Tokens（1 次请求用量未知）" in out

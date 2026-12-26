@@ -104,7 +104,8 @@ def test_model_cannot_override_workspace(tmp_path):
     call = ToolCall("bad", "read_file", '{"path":"x","workspace":".."}')
     message = execute_tool_call(call, workspace=tmp_path)
     assert message["tool_call_id"] == "bad"
-    assert "只接受一个 path 参数" in message["content"]
+    assert "未声明的额外参数" in message["content"]
+    assert ".." not in message["content"]
 
 
 def test_missing_calls_cannot_finish_as_tool_calls():

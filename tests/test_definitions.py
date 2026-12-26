@@ -14,23 +14,19 @@ def test_tool_definitions_are_json_serializable() -> None:
 def test_read_file_definition_exposes_only_model_input() -> None:
     """read_file 只向模型暴露 path，不暴露 workspace。"""
 
-    assert len(TOOL_DEFINITIONS) == 1
-
-    tool = TOOL_DEFINITIONS[0]
-    assert tool["type"] == "function"
-
-    function = tool["function"]
-    assert isinstance(function, dict)
-    assert function["name"] == "read_file"
+    # 按名称定位，新增其他工具时仍可独立检查 read_file。
+    (function,) = [
+        tool["function"] for tool in TOOL_DEFINITIONS
+        if tool["type"] == "function" and tool["function"]["name"] == "read_file"
+    ]
 
     parameters = function["parameters"]
     assert isinstance(parameters, dict)
     assert parameters["type"] == "object"
     assert parameters["required"] == ["path"]
     assert parameters["additionalProperties"] is False
-    assert parameters["properties"] == {
-        "path": {
-            "type": "string",
-            "description": "相对于工作区根目录的文件路径。",
-        }
-    }
+    properties = parameters["properties"]
+    assert set(properties) == {"path"}
+    assert properties["path"]["type"] == "string"
+    assert properties["path"]["minLength"] == 1
+    assert properties["path"]["description"] == "相对于工作区根目录的文件路径。"
