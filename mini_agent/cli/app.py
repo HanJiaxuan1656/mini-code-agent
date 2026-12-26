@@ -1,115 +1,98 @@
 import asyncio
-import sys
 from pathlib import Path
 
 from openai.types.chat import ChatCompletionMessageParam
+from rich.console import Console
 
 from mini_agent.agent.loop import MaxStepsExceededError, run_agent
+from mini_agent.cli.display import (
+    TurnDisplay,
+    print_session_usage,
+    print_welcome,
+)
 from mini_agent.llm.client import LLMClient
-from mini_agent.llm.exceptions import IncompleteResponseError, LLMError
-from mini_agent.llm.schemas import TokenUsage
-from mini_agent.llm.usage import SessionUsage
+from mini_agent.llm.exceptions import (
+    IncompleteResponseError,
+    LLMError,
+)
 
-def print_usage(
-    step: int,
-    usage: TokenUsage | None,
-    stats: SessionUsage,
-) -> None:
-    """展示当前决策步骤的用量和整个会话的累计用量。"""
 
-    if usage is None:
-        token_info = "Token 用量未知"
-    else:
-        token_info = (
-            f"输入 {usage.input_tokens} | "
-            f"输出 {usage.output_tokens} | "
-            f"总计 {usage.total_tokens}"
-        )
-
-    print(
-        f"[步骤 {step}] {token_info} | "
-        f"耗时 {stats.last_duration:.2f}s"
-    )
-
-    print(
-        f"[会话] 请求 {stats.request_count} 次 | "
-        f"重试 {stats.retry_count} 次 | "
-        f"已知 Token {stats.total_tokens} | "
-        f"累计耗时 {stats.total_duration:.2f}s"
-    )
-
-    if stats.unknown_usage_count > 0:
-        print(
-            f"[提示] 存在 {stats.unknown_usage_count} 次请求"
-            "未获取 Token 用量"
-        )
-
-# 承担终端文本展示的职责
 def run_cli(
     runner: asyncio.Runner,
     client: LLMClient,
     *,
     workspace: Path | None,
+    verbose: bool = False,
 ) -> int:
-    """启动终端对话循环，维护当前会话的消息历史。"""
+    """启动终端对话循环，维护当前会话历史。"""
 
     history: list[ChatCompletionMessageParam] = []
 
-    print("Mini Coding Agent 已启动，输入 /exit 退出。")
+    # 普通终端输出
+    console = Console(
+        highlight=False,
+        markup=False,
+    )
 
-    if workspace is None:
-        print("[模式] 普通对话，未启用文件工具。")
-    else:
-        print(f"[工作区] {workspace}")
-        print("[模式] Agent，已启用只读文件工具。")
+    # 错误信息仍然输出到标准错误流
+    error_console = Console(
+        stderr=True,
+        highlight=False,
+        markup=False,
+    )
 
-    # 标记当前模型步骤是否已经输出过正文
-    has_text = False
+    # 当前会话累计任务数与工具调用次数
+    turns = 0
+    tools = 0
 
-    def on_text(content: str) -> None:
-        """实时展示模型返回的文本片段。"""
-
-        nonlocal has_text  # # ← 声明要改的是外层那个 has_text 而不是在里面又建一个局部变量
-
-        # 第一个文本片段到达时再打印前缀
-        if not has_text:
-            print("助手：", end="", flush=True)
-            has_text = True
-
-        print(content, end="", flush=True)
-
-    def on_step_finished(
-        step: int,
-        usage: TokenUsage | None,
-    ) -> None:
-        """一次模型决策完成后，展示用量统计。"""
-
-        nonlocal has_text
-
-        if has_text:
-            print()
-
-        has_text = False
-
-        print_usage(step, usage, client.usage)
-
-    def on_tool(name: str) -> None:
-        """展示 Agent 即将执行的工具。"""
-
-        print(f"[工具调用] {name}")
+    # 展示启动信息
+    print_welcome(
+        console,
+        model=client.config.model,
+        workspace=workspace,
+        verbose=verbose,
+    )
 
     while True:
         try:
-            user_input = input("\n你：").strip()
+            # 使用青色提示符区分用户输入
+            console.print()
+
+            console.print(
+                "❯ ",
+                style="bold cyan",
+                end="",
+            )
+
+            user_input = input("").strip()
 
         except (KeyboardInterrupt, EOFError):
-            print("\n已退出 Mini Coding Agent。")
+            console.print()
+
+            console.print(
+                "已退出 Mini Coding Agent。",
+                style="dim",
+            )
             break
 
         if user_input == "/exit":
+            console.print(
+                "已退出 Mini Coding Agent。",
+                style="dim",
+            )
             break
 
         if not user_input:
+            continue
+
+        # 先处理本地命令
+        if user_input == "/usage":
+            print_session_usage(
+                console,
+                client.usage,
+                turns,
+                tools,
+            )
             continue
 
         user_message: ChatCompletionMessageParam = {
@@ -117,43 +100,62 @@ def run_cli(
             "content": user_input,
         }
 
-        # 本轮使用独立的临时消息列表
+        # 本轮任务使用临时消息列表
         messages = [*history, user_message]
 
+        turns += 1
+
+        # 每轮任务创建独立的展示对象
+        display = TurnDisplay(
+            console,
+            client.usage,
+            verbose=verbose,
+        )
+
+        error: str | None = None
+        error_style = "red"
+
         try:
-            # 执行完整的 Agent Loop
             runner.run(
                 run_agent(
                     client=client,
                     messages=messages,
                     workspace=workspace,
-                    on_text=on_text,
-                    on_step_finished=on_step_finished,
-                    on_tool=on_tool,
+                    events=display,
                 )
             )
 
         except KeyboardInterrupt:
-            print("\n[已停止本轮任务]")
-            continue
+            error = "已停止本轮任务"
+            error_style = "yellow"
 
         except MaxStepsExceededError as exc:
-            print(f"\n[步数限制] {exc}", file=sys.stderr)
-            continue
+            error = f"步数限制：{exc}"
+            error_style = "yellow"
 
         except IncompleteResponseError as exc:
-            print(f"\n[回答未完成] {exc}", file=sys.stderr)
-            continue
+            error = f"回答未完成：{exc}"
 
         except LLMError as exc:
-            print(f"\n[模型错误] {exc}", file=sys.stderr)
-            continue
+            error = f"模型错误：{exc}"
+
+        else:
+            # 只有完整完成的任务才能更新正式历史
+            history = messages
 
         finally:
-            # 避免中断或异常影响下一轮的文本展示
-            has_text = False
+            # 确保动画和流式文本正确收尾
+            display.close_step()
 
-        # 只有整个 Agent Loop 成功结束，才更新正式历史
-        history = messages
+            tools += display.tool_count
+
+            if error is not None:
+                error_console.print(
+                    f"  ! {error}",
+                    style=error_style,
+                )
+
+            # 每轮任务只展示一次汇总
+            display.print_summary()
 
     return 0

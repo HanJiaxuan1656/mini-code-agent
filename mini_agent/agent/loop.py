@@ -11,8 +11,8 @@ from mini_agent.llm.schemas import (
     ChatResult,
     StreamFinished,
     TextDelta,
-    TokenUsage,
 )
+from mini_agent.agent.events import AgentEvents
 from mini_agent.tools.definitions import TOOL_DEFINITIONS
 
 
@@ -67,68 +67,53 @@ async def run_agent(
     messages: list[ChatCompletionMessageParam],
     *,
     workspace: Path | None,
-    on_text: Callable[[str], None],
-    on_step_finished: Callable[[int, TokenUsage | None], None],
-    on_tool: Callable[[str], None],
+    events: AgentEvents | None = None,
     max_steps: int = 10,
 ) -> None:
-    """执行一轮 Agent 任务，将完整消息追加到临时 messages 中。"""
+    """执行一轮任务，在临时 messages 中保存完整消息。"""
 
     if max_steps < 1:
         raise ValueError("max_steps 必须大于零。")
 
-    for step in range(1, max_steps + 1):
+    if events is None:
+        events = AgentEvents()
 
-        # 1. 请求模型，获取本次决策
+    for step in range(1, max_steps + 1):
+        # 等待网络响应之前，先通知 CLI。
+        events.on_step_started(step)
         result = await _generate_step(
             client=client,
             messages=messages,
             enable_tools=workspace is not None,
-            on_text=on_text,
+            on_text=events.on_text,
         )
 
-        # 将本次模型调用的用量交给 CLI 展示
-        on_step_finished(step, result.usage)
+        # 此时流已经读完，客户端已经记录了本次请求的用量和耗时。
+        events.on_step_finished(result.finish_reason)
 
-        # 2. 没有工具调用，说明模型准备结束本轮任务
         if not result.tool_calls:
-
             if not result.content.strip():
-                raise IncompleteResponseError(
-                    "模型未返回有效文本。"
-                )
-
-            # 保存最终回答
+                raise IncompleteResponseError("模型未返回有效文本。")
             messages.append(build_assistant_message(result))
             return
 
-        # 未启用工具时，即使模型意外请求调用工具，也拒绝执行
         if workspace is None:
             raise IncompleteResponseError(
                 "当前未指定工作区，无法执行工具调用。"
             )
 
-        # 最后一步仍要求调用工具，已经没有下一次模型决策机会
         if step == max_steps:
             raise MaxStepsExceededError(
                 f"已达到最大步数 {max_steps}，任务尚未完成。"
             )
 
-        # 3. 先保存模型发起工具调用的 assistant 消息
         messages.append(build_assistant_message(result))
 
-        # 4. 逐个执行模型请求的工具
         for call in result.tool_calls:
-
-            # 通知 CLI 当前正在执行哪个工具
-            on_tool(call.name)
-
+            # 执行器知道参数是否有效、读取是否成功，所以由它报告工具事件。
             tool_message = execute_tool_call(
                 call,
                 workspace=workspace,
+                events=events,
             )
-
-            # 5. 将执行结果加入上下文
             messages.append(tool_message)
-
-        # 下一次循环会携带最新的 messages 再次请求模型

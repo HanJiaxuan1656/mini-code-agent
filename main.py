@@ -9,8 +9,8 @@ from mini_agent.config.loader import load_settings
 from mini_agent.llm.client import LLMClient
 
 
-def parse_workspace() -> Path | None:
-    """解析命令行参数并检查用户指定的工作区。"""
+def parse_args() -> tuple[Path | None, bool]:
+    """解析工作区和详细输出开关。"""
 
     parser = argparse.ArgumentParser(
         description="Mini Coding Agent",
@@ -23,11 +23,17 @@ def parse_workspace() -> Path | None:
         help="允许 Agent 操作的工作区目录",
     )
 
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="显示每一步的结束原因、用量、重试次数和模型耗时",
+    )
+
     args = parser.parse_args()
 
     # 没有指定工作区时，保留普通对话模式
     if args.workspace is None:
-        return None
+        return None, args.verbose
 
     try:
         # 将用户输入的路径转换为真实的绝对路径
@@ -41,13 +47,13 @@ def parse_workspace() -> Path | None:
     if not workspace.is_dir():
         parser.error("工作区必须是一个目录。")
 
-    return workspace
+    return workspace, args.verbose
 
 # 我们约定返回 0 表示成功，返回 1 表示失败。
 def main(runner: asyncio.Runner) -> int:
 
     # 解析用户希望 Agent 操作的工作区
-    workspace = parse_workspace()
+    workspace, verbose = parse_args()
 
     # Agent 自身的配置始终从项目根目录加载
     project_root = Path(__file__).resolve().parent
@@ -70,6 +76,7 @@ def main(runner: asyncio.Runner) -> int:
             runner=runner,
             client=client,
             workspace=workspace,
+            verbose=verbose,
         )
 
     finally:

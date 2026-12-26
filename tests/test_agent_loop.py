@@ -1,11 +1,15 @@
 import asyncio
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 
 import pytest
 
 from mini_agent.agent.loop import MaxStepsExceededError, run_agent
 from mini_agent.cli.app import run_cli
+from mini_agent.cli.display import TurnDisplay
 from mini_agent.llm.exceptions import IncompleteResponseError
-from mini_agent.llm.schemas import StreamFinished, TextDelta, ToolCall
+from mini_agent.llm.schemas import StreamFinished, TextDelta, TokenUsage, ToolCall
 from mini_agent.llm.usage import SessionUsage
 from mini_agent.tools.definitions import TOOL_DEFINITIONS
 
@@ -20,6 +24,7 @@ class ScriptedClient:
     """每次请求依次返回一组预设的流式事件。"""
 
     def __init__(self, *steps):
+        self.config = SimpleNamespace(model="offline-model")
         self.steps = iter(steps)
         self.requests = []
         self.usage = SessionUsage()
@@ -27,18 +32,19 @@ class ScriptedClient:
     async def chat_stream(self, messages, *, tools):
         # 循环会继续追加消息，保存请求当时的列表。
         self.requests.append((messages.copy(), tools))
-        for event in next(self.steps):
-            yield event
+        # 和真实客户端一样，在流结束时更新会话累计值。
+        with self.usage.track_attempt(is_retry=False) as attempt:
+            for event in next(self.steps):
+                if isinstance(event, StreamFinished):
+                    attempt.usage = event.usage
+                yield event
 
 
 def run_turn(client, workspace, *, max_steps=2):
     messages = [{"role": "user", "content": "读取 note.txt"}]
-    asyncio.run(run_agent(
-        client, messages, workspace=workspace, max_steps=max_steps,
-        on_text=lambda text: None,
-        on_step_finished=lambda step, usage: None,
-        on_tool=lambda name: None,
-    ))
+    asyncio.run(
+        run_agent(client, messages, workspace=workspace, max_steps=max_steps)
+    )
     return messages
 
 
@@ -59,7 +65,7 @@ def test_last_step_can_answer_with_file_content(tmp_path):
 def test_last_step_stops_before_executing_another_tool(tmp_path, monkeypatch):
     executed = []
 
-    def record_call(call, *, workspace):
+    def record_call(call, *, workspace, events=None):
         executed.append(call.id)
         return {"role": "tool", "tool_call_id": call.id, "content": "已读"}
 
@@ -96,3 +102,67 @@ def test_cli_discards_incomplete_turn_and_keeps_previous_history(tmp_path, monke
         {"role": "assistant", "content": "你好"},
         {"role": "user", "content": "继续"},
     ]
+
+
+def test_cli_summarizes_each_turn_and_handles_usage_locally(tmp_path, monkeypatch, capsys):
+    (tmp_path / "note.txt").write_text("工具执行失败：这行只是文件内容", encoding="utf-8")
+    inputs = iter(["读文件", "/usage", "继续", "/usage", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(inputs))
+    client = ScriptedClient(
+        [replace(READ_NOTE, usage=TokenUsage(10, 2, 12))],
+        [TextDelta("已读"), replace(STOP, usage=TokenUsage(20, 3, 23))],
+        [TextDelta("好"), replace(STOP, usage=TokenUsage(4, 1, 5))],
+    )
+    with asyncio.Runner() as runner:
+        run_cli(runner, client, workspace=tmp_path)
+
+    out = capsys.readouterr().out
+    assert "offline-model" in out and "Agent · 只读" in out
+    assert out.index("Read(note.txt)") < out.index("读取成功") < out.index("● 已读")
+    assert "read_file 失败" not in out and "[步骤 " not in out
+    assert out.count(" 步 · ") == 2
+    assert "2 步 · 1 次工具调用 · 35 Tokens" in out
+    assert "1 步 · 5 Tokens" in out
+    # 表格的列宽取决于终端，只检查内容与累计值。
+    totals = [line.split()[-1] for line in out.splitlines() if "已知总 Token" in line]
+    assert totals == ["35", "40"]
+    assert len(client.requests) == 3
+    assert all(m.get("content") != "/usage" for m in client.requests[-1][0])
+
+
+def test_verbose_shows_steps_tool_failure_and_missing_usage(tmp_path, monkeypatch, capsys):
+    inputs = iter(["读文件", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(inputs))
+    client = ScriptedClient(
+        [READ_NOTE],
+        [TextDelta("未找到"), replace(STOP, usage=TokenUsage(5, 2, 7))],
+    )
+    with asyncio.Runner() as runner:
+        run_cli(runner, client, workspace=tmp_path, verbose=True)
+
+    out = capsys.readouterr().out
+    assert "[步骤 1] finish_reason=tool_calls" in out
+    assert "read_file 失败" in out and "读取成功" not in out
+    assert "[步骤 2] finish_reason=stop" in out
+    assert out.count(" 步 · ") == 1
+    assert "1 次工具调用 · 已知 7 Tokens（1 次请求用量未知）" in out
+
+
+def test_spinner_stops_on_tool_step_first_text_and_cleanup(capsys):
+    console = Mock(is_terminal=True, is_dumb_terminal=False)
+    spinner = console.status.return_value
+    display = TurnDisplay(console, SessionUsage(), verbose=False)
+
+    display.on_step_started(1)
+    display.on_step_finished("tool_calls")
+    display.on_step_started(2)
+    display.on_text("你")
+    assert spinner.method_calls == [call.start(), call.stop()] * 2
+    display.on_text("好\n第二行")
+    display.on_step_finished("stop")
+    display.on_step_started(3)
+    display.close_step()  # 等待时中断，走 finally 清理。
+    assert spinner.method_calls == [call.start(), call.stop()] * 3
+    # 前缀由 Rich 输出，正文由内置 print 流式输出。
+    assert sum(c.args == ("● ",) for c in console.print.call_args_list) == 1
+    assert capsys.readouterr().out == "你好\n  第二行\n"

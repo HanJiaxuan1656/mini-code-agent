@@ -6,14 +6,19 @@ from mini_agent.llm.schemas import ToolCall
 from mini_agent.tools.arguments import parse_tool_arguments
 from mini_agent.tools.exceptions import ToolError, ToolInputError
 from mini_agent.tools.read_file import read_file
+from mini_agent.agent.events import AgentEvents
 
 
 def execute_tool_call(
     call: ToolCall,
     *,
     workspace: Path,
+    events: AgentEvents | None = None,
 ) -> ChatCompletionToolMessageParam:
-    """执行一次工具调用，并构造返回给模型的工具消息。"""
+    """执行工具，将状态通知调用方，将协议消息返回给模型。"""
+
+    if events is None:
+        events = AgentEvents()
 
     try:
         # 将模型返回的 JSON 字符串解析为 Python 字典
@@ -35,14 +40,19 @@ def execute_tool_call(
         if not isinstance(path, str):
             raise ToolInputError("path 参数必须是字符串。")
 
-        # 工作区由 Agent 提供，模型无权指定
+        # 只传递通过类型检查的路径，不把文件正文交给展示层。
+        events.on_tool_started(call.name, path)
         content = read_file(path, workspace=workspace)
 
     except ToolError as exc:
-        # 将可预期的工具错误反馈给模型，允许模型后续修正
-        content = f"工具执行失败：{exc}"
+        # 参数校验失败时也会走到这里，可能没有对应的开始通知。
+        error = str(exc)
+        events.on_tool_finished(call.name, error)
+        content = f"工具执行失败：{error}"
 
-    # 无论成功还是失败，都要关联原始工具调用的 ID
+    else:
+        events.on_tool_finished(call.name, None)
+
     return {
         "role": "tool",
         "tool_call_id": call.id,
