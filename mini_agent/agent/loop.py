@@ -68,7 +68,7 @@ async def run_agent(
     *,
     workspace: Path | None,
     events: AgentEvents | None = None,
-    max_steps: int = 10,
+    max_steps: int = 200,
 ) -> None:
     """执行一轮任务，在临时 messages 中保存完整消息。"""
 

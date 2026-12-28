@@ -337,6 +337,60 @@ class TurnDisplay(AgentEvents):
         # 直接回车、输入 n 或其他内容都视为拒绝。
         return answer in {"y", "yes"}
 
+    def confirm_batch_read(
+        self,
+        *,
+        pattern: str,
+        targets: tuple[Path, ...],
+    ) -> bool:
+        """展示批量读取申请，并获取本次授权。"""
+
+        self._stop_waiting()
+
+        if not targets or not sys.stdin.isatty():
+            return False
+
+        self.console.print()
+        self.console.print(
+            "  ⚠ 搜索操作需要批量授权",
+            style="bold yellow",
+        )
+
+        self.console.print(
+            f"  搜索关键词：{pattern!r}",
+            markup=False,
+        )
+
+        self.console.print(
+            f"  以下 {len(targets)} 个文件需要额外授权："
+        )
+
+        for index, target in enumerate(targets, start=1):
+            self.console.print(
+                f"    {index}. {str(target)!r}",
+                markup=False,
+            )
+
+        self.console.print(
+            "  匹配到的内容将发送给模型服务。",
+            style="yellow",
+        )
+
+        self.console.print(
+            "  是否允许本次搜索读取以上全部文件？[y/N] ",
+            style="bold yellow",
+            end="",
+        )
+
+        try:
+            answer = input("").strip().lower()
+
+        except EOFError:
+            self.console.print()
+            return False
+
+        return answer in {"y", "yes"}
+
     def on_tool_started(
             self,
             name: str,

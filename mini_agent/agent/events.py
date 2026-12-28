@@ -1,3 +1,5 @@
+from pathlib import Path
+
 from mini_agent.permissions.schemas import (
     PermissionRequest,
     PermissionResult,
@@ -25,6 +27,17 @@ class AgentEvents:
         # 默认情况下没有真实用户交互能力。
         # 例如离线调用 Agent Loop 或后台运行时，
         # 不能因为缺少确认界面就自动获得操作权限。
+        return False
+
+    def confirm_batch_read(
+        self,
+        *,
+        pattern: str,
+        targets: tuple[Path, ...],
+    ) -> bool:
+        """请求用户授权本次搜索读取指定的一组文件。"""
+
+        # 没有交互能力时，默认拒绝批量读取。
         return False
 
     def on_tool_started(

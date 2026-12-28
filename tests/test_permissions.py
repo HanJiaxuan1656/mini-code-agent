@@ -144,3 +144,28 @@ def test_swapped_target_requires_new_approval(tmp_path, monkeypatch):
     events.confirm_permission.assert_called_once()
     events.on_tool_started.assert_not_called()
     execute.assert_not_called()
+
+
+def test_grep_rechecks_directory_after_batch_approval(tmp_path, monkeypatch):
+    """授权期间原目录变成指向另一个目录的联接，不能沿用旧授权读取新目标。"""
+    root = tmp_path / "workspace"
+    original = root / "docs"
+    original.mkdir(parents=True)
+    (original / "note.txt").write_text("needle", encoding="utf-8")
+    other = root / "other"
+
+    def approve(*, pattern, targets):
+        assert targets == ((original / "note.txt").resolve(),)
+        original.rename(other)
+        _link_directory(original, other)
+        return True
+
+    events = Mock(spec=AgentEvents)
+    events.confirm_batch_read.side_effect = approve
+    reader = Mock()
+    monkeypatch.setattr("mini_agent.tools.grep.iter_checked_lines", reader)
+    call = ToolCall("batch", "grep", '{"pattern":"needle"}')
+    message = execute_tool_call(call, workspace=root, events=events)
+    events.confirm_batch_read.assert_called_once()
+    reader.assert_not_called()
+    assert "跳过 1" in message["content"]

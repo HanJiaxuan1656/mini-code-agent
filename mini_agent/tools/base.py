@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from pathlib import Path
+from mini_agent.tools.context import ToolContext
 from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict
@@ -42,13 +42,16 @@ class Tool(BaseModel, ABC):
         ...
 
     @abstractmethod
-    def execute(self, *, target: Path | None) -> str:
-        """执行已经获得授权的工具操作。
+    def execute(self, *, context: ToolContext) -> str:
+        """执行已经获得初始授权的工具操作。
 
-        target 是权限模块检查后得到的实际目标路径，
-        由工具执行器传入，模型不能直接提供这个参数。
+        context 由工具执行器创建，包含工作区根目录、
+        已授权的操作目标以及当前任务的事件接口。
 
-        非文件类工具可以没有目标路径，因此允许为 None。
+        对于只操作一个目标的工具，可以直接使用 context.target。
+
+        对于目录遍历和内容搜索等涉及多个目标的工具，
+        在访问新发现的目标之前仍需检查相应权限。
         """
 
         ...

@@ -71,21 +71,20 @@ def evaluate_permission(
 ) -> PermissionResult:
     """根据工具请求和工作区做出权限决策。"""
 
-    # 当前阶段只开放文件读取。
-    # 后续实现写入和命令执行时，再增加相应的权限策略。
-    # 对暂时不支持的操作默认拒绝。
-    if request.action != Action.READ:
+    # 当前阶段开放目录浏览和文件读取。
+    # WRITE、EXECUTE 等尚未实现的操作仍然默认拒绝。
+    if request.action not in (Action.LIST, Action.READ):
         return PermissionResult(
             decision=Decision.DENY,
             reason="当前不允许执行此类操作。",
         )
 
-    # 读取文件必须提供路径。
-    # 即使工具实现出现遗漏，也不能直接放行。
+    # 目录浏览和文件读取都需要明确的操作路径。
+    # 如果工具没有提供路径，无法判断操作范围，默认拒绝。
     if request.path is None:
         return PermissionResult(
             decision=Decision.DENY,
-            reason="读取操作缺少文件路径。",
+            reason="文件系统操作缺少目标路径。",
         )
 
     try:
@@ -133,6 +132,21 @@ def evaluate_permission(
                 decision=Decision.DENY,
                 reason="禁止读取敏感文件。",
             )
+
+    # 执行到这里，说明目标已经通过以下检查：
+    # 1. 位于工作区内部。
+    # 2. 原始路径和实际路径均未命中受保护目录。
+    # 3. 原始文件名和实际文件名均未命中敏感文件规则。
+    #
+    # LIST 只允许查看目录结构和文件名称，
+    # 不需要继续匹配文件内容读取白名单。
+    if request.action == Action.LIST:
+        return PermissionResult(
+            decision=Decision.ALLOW,
+            reason="允许查看目标名称和目录结构。",
+            target=target,
+        )
+
 
     # 只有原始文件名和实际文件名都命中允许规则，
     # 才直接放行，避免通过别名获得更宽松的权限。

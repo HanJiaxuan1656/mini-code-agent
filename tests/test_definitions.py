@@ -12,7 +12,7 @@ def test_tool_definitions_are_json_serializable() -> None:
 
 
 def test_read_file_definition_exposes_only_model_input() -> None:
-    """read_file 只向模型暴露 path，不暴露 workspace。"""
+    """只有 path 必填，运行时上下文不进入模型参数。"""
 
     # 按名称定位，新增其他工具时仍可独立检查 read_file。
     (function,) = [
@@ -26,7 +26,9 @@ def test_read_file_definition_exposes_only_model_input() -> None:
     assert parameters["required"] == ["path"]
     assert parameters["additionalProperties"] is False
     properties = parameters["properties"]
-    assert set(properties) == {"path"}
+    assert set(properties) == {"path", "offset", "limit"}
+    assert properties["offset"]["default"] is None
+    assert properties["limit"]["default"] is None
     assert properties["path"]["type"] == "string"
     assert properties["path"]["minLength"] == 1
     assert properties["path"]["description"] == "相对于工作区根目录的文件路径。"

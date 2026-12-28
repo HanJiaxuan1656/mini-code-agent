@@ -6,13 +6,18 @@ from pathlib import Path
 class Action(StrEnum):
     """工具希望执行的操作类型。"""
 
-    # 读取文件内容
+    # 查看目录结构、文件名称和路径。
+    # 该权限不包含读取文件正文的能力。
+    LIST = "list"
+
+    # 读取文件内容。
+    # ReadFile 和 Grep 在读取正文前都需要检查此权限。
     READ = "read"
 
-    # 修改或创建文件，后续 Write 和 Edit 工具使用
+    # 修改或创建文件，后续 Write 和 Edit 工具使用。
     WRITE = "write"
 
-    # 执行本地命令，后续测试执行器使用
+    # 执行本地命令，后续测试执行器使用。
     EXECUTE = "execute"
 
 

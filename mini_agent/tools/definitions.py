@@ -2,18 +2,23 @@ from typing import Final
 
 from openai.types.chat import ChatCompletionToolUnionParam
 
+from mini_agent.tools.glob import GlobTool
+from mini_agent.tools.list_directory import ListDirectoryTool
 from mini_agent.tools.read_file import ReadFileTool
 from mini_agent.tools.registry import ToolRegistry
+from mini_agent.tools.grep import GrepTool
 
 
-# 在这里集中注册程序允许调用的工具类。启动时无需知道任何一次调用的具体参数。
+# 集中注册允许模型调用的工具类。
 TOOL_REGISTRY: Final = ToolRegistry(
     ReadFileTool,
+    ListDirectoryTool,
+    GlobTool,
+    GrepTool,
 )
 
 
-# 导入本模块时生成一次工具定义。Agent Loop 在启用工作区时将这份列表发给模型。
-# 列表是生成时的快照，后续修改注册表不会自动更新它。
+# 启动时根据工具类生成模型需要的 JSON Schema。
 TOOL_DEFINITIONS: Final[list[ChatCompletionToolUnionParam]] = (
     TOOL_REGISTRY.definitions()
 )

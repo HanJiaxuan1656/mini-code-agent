@@ -1,4 +1,3 @@
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -8,12 +7,13 @@ from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.llm.schemas import ToolCall
 from mini_agent.permissions.schemas import Action, PermissionRequest
 from mini_agent.tools.base import Tool
+from mini_agent.tools.context import ToolContext
 from mini_agent.tools.read_file import ReadFileTool
 from mini_agent.tools.registry import ToolRegistry
 
 
 class FileNameTool(Tool):
-    """测试第二种参数结构。当前策略只授权读取，因此用 source 声明文件目标。"""
+    """测试使用另一种参数结构的工具能否接收已授权的执行上下文。"""
 
     tool_name = "file_name"
     description = "返回授权目标的文件名"
@@ -22,8 +22,10 @@ class FileNameTool(Tool):
     def permission_request(self) -> PermissionRequest:
         return PermissionRequest(Action.READ, self.source)
 
-    def execute(self, *, target: Path | None) -> str:
+    def execute(self, *, context: ToolContext) -> str:
+        target = context.target
         assert target is not None and target.is_absolute()
+        assert target == context.workspace / self.source
         return target.name
 
 

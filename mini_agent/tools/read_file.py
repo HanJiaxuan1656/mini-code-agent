@@ -13,6 +13,7 @@ from mini_agent.permissions.schemas import (
     PermissionRequest,
 )
 from mini_agent.tools.base import Tool
+from mini_agent.tools.context import ToolContext
 from mini_agent.tools.exceptions import (
     ToolExecutionError,
     ToolInputError,
@@ -22,6 +23,13 @@ from mini_agent.tools.exceptions import (
 
 # 单次最多读取 64 KiB，避免大文件占用过多内存和模型上下文。
 MAX_FILE_BYTES = 64 * 1024
+
+# 分段读取时限制单行大小和单次扫描量。
+MAX_LINE_BYTES = 64 * 1024
+MAX_SCAN_BYTES = 8 * 1024 * 1024
+
+DEFAULT_READ_LINES = 100
+MAX_READ_CHARS = 12_000
 
 
 @contextmanager
@@ -57,6 +65,79 @@ def _translate_file_errors(subject: str) -> Iterator[None]:
             f"{subject}访问失败：{type(exc).__name__}"
         ) from exc
 
+
+def iter_checked_lines(
+    target: Path,
+    *,
+    max_bytes: int = MAX_SCAN_BYTES,
+) -> Iterator[tuple[int, str]]:
+    """逐行读取已经获得内容读取权限的 UTF-8 文件。"""
+
+    with _translate_file_errors("目标文件"):
+        if not S_ISREG(target.stat().st_mode):
+            raise ToolInputError("目标不是普通文件。")
+
+        with target.open("rb") as file:
+            number = 0
+
+            while True:
+                # 限制单行读取量，避免异常长行占用过多内存。
+                data = file.readline(MAX_LINE_BYTES + 1)
+
+                if not data:
+                    break
+
+                if len(data) > MAX_LINE_BYTES:
+                    raise ToolExecutionError("文件中存在过长的行。")
+
+                if file.tell() > max_bytes:
+                    raise ToolExecutionError("超过单次文件扫描限制。")
+
+                if b"\x00" in data:
+                    raise ToolExecutionError("文件可能是二进制文件。")
+
+                number += 1
+                line = data.decode("utf-8").rstrip("\r\n")
+
+                yield number, line
+
+
+def _read_range(
+    target: Path,
+    *,
+    offset: int,
+    limit: int,
+) -> str:
+    """从指定行开始读取，并为每行添加真实行号。"""
+
+    results: list[str] = []
+    total_chars = 0
+
+    for number, line in iter_checked_lines(target):
+        if number < offset:
+            continue
+
+        text = f"{number} | {line}"
+
+        if total_chars + len(text) + 1 > MAX_READ_CHARS:
+            # 首行单独也放不下时，保留片段并推进到下一行，避免反复请求同一页。
+            if not results:
+                suffix = f"…[本行已截断，下一行是第 {number + 1} 行。]"
+                return text[:MAX_READ_CHARS - len(suffix)] + suffix
+
+            results.append(f"[提示] 达到输出限制，下一行是第 {number} 行。")
+            break
+
+        results.append(text)
+        total_chars += len(text) + 1
+
+        if len(results) >= limit:
+            break
+
+    if not results:
+        return "文件为空或起始行超出文件范围。"
+
+    return "\n".join(results)
 
 def _read_checked_file(target: Path) -> str:
     """读取已经通过权限检查的目标文件。"""
@@ -121,46 +202,62 @@ def read_file(path: str, *, workspace: Path) -> str:
 
 
 class ReadFileTool(Tool):
-    """读取工作区内文本文件的工具。"""
+    """读取工作区内的文本文件，支持按行分段读取。"""
 
     tool_name: ClassVar[str] = "read_file"
 
     description: ClassVar[str] = (
         "读取工作区内的 UTF-8 文本文件。"
-        "path 必须是相对于工作区根目录的相对路径。"
-        "部分文件需要用户授权，敏感文件禁止读取。"
+        "小文件可以直接读取，大文件建议指定 offset 和 limit。"
+        "分段读取时返回行号和对应内容。"
     )
 
-    # 模型仍然只需要提供 path。
-    # workspace 和经过权限检查的 target 都由程序控制。
     path: str = Field(
         min_length=1,
         description="相对于工作区根目录的文件路径。",
     )
 
-    def summary(self) -> str:
-        """返回适合在终端展示的文件路径。"""
+    offset: int | None = Field(
+        default=None,
+        ge=1,
+        description="起始行号，从 1 开始。",
+    )
 
-        return self.path
+    limit: int | None = Field(
+        default=None,
+        ge=1,
+        le=500,
+        description="最多读取多少行，分段读取时默认 100 行。",
+    )
+
+    def summary(self) -> str:
+        if self.offset is None and self.limit is None:
+            return self.path
+
+        return (
+            f"{self.path}, "
+            f"offset={self.offset or 1}, "
+            f"limit={self.limit or DEFAULT_READ_LINES}"
+        )
 
     def permission_request(self) -> PermissionRequest:
-        """声明本次工具调用希望读取哪个文件。"""
-
-        # self.path 来自经过 Pydantic 校验的模型参数。
-        # 这里只负责描述操作，不决定是否允许读取。
         return PermissionRequest(
             action=Action.READ,
             path=self.path,
         )
 
-    def execute(self, *, target: Path | None) -> str:
-        """使用执行器传入的已授权目标路径读取文件。"""
+    def execute(self, *, context: ToolContext) -> str:
+        target = context.target
 
-        # 文件读取工具必须存在具体目标。
-        # 如果执行器没有提供目标，不能退回使用 self.path。
         if target is None:
-            raise ToolPermissionError(
-                "缺少经过授权的文件路径。"
-            )
+            raise ToolPermissionError("缺少经过授权的文件路径。")
 
-        return _read_checked_file(target)
+        # 未指定分段参数时，保留原来的完整读取行为。
+        if self.offset is None and self.limit is None:
+            return _read_checked_file(target)
+
+        return _read_range(
+            target,
+            offset=self.offset or 1,
+            limit=self.limit or DEFAULT_READ_LINES,
+        )

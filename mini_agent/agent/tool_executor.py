@@ -4,6 +4,7 @@ from openai.types.chat import ChatCompletionToolMessageParam
 
 from mini_agent.agent.events import AgentEvents
 from mini_agent.llm.schemas import ToolCall
+from mini_agent.tools.context import ToolContext
 from mini_agent.permissions.policy import evaluate_permission
 from mini_agent.permissions.schemas import (
     Decision,
@@ -112,9 +113,23 @@ def execute_tool_call(
             tool.summary(),
         )
 
-        # 第五步：将实际获得授权的目标路径交给工具。
-        content = tool.execute(
+        # 第五步：为本次工具调用创建独立的运行时上下文。
+        #
+        # workspace 来自用户启动时指定的工作区。
+        # target 来自上面的 _authorize() 权限检查结果。
+        # events 来自 Agent Loop，负责事件通知和用户交互。
+        #
+        # 以上三个对象都由程序提供，模型无法通过 JSON 参数修改。
+        context = ToolContext(
+            workspace=workspace,
             target=target,
+            events=events,
+        )
+
+        # 第六步：将上下文交给具体工具。
+        # 每个工具根据自己的职责使用需要的信息。
+        content = tool.execute(
+            context=context,
         )
 
     except ToolError as exc:
