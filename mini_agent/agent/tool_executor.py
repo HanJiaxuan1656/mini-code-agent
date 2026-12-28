@@ -7,6 +7,7 @@ from mini_agent.llm.schemas import ToolCall
 from mini_agent.tools.context import ToolContext
 from mini_agent.permissions.policy import evaluate_permission
 from mini_agent.permissions.schemas import (
+    Action,
     Decision,
     PermissionRequest,
 )
@@ -15,7 +16,8 @@ from mini_agent.tools.exceptions import (
     ToolError,
     ToolPermissionError,
 )
-
+from mini_agent.tools.file_change import FileChangeTool
+from mini_agent.changes.manager import ChangeManager
 
 def _authorize(
     request: PermissionRequest,
@@ -72,12 +74,53 @@ def _authorize(
     # 当前操作已被直接允许，或者已经获得用户授权。
     return result.target
 
+def _prepare_write_target(
+    request: PermissionRequest,
+    *,
+    workspace: Path,
+    events: AgentEvents,
+) -> Path:
+    """检查写入目标，并取得准备修改方案需要的读取权限。"""
+
+    result = evaluate_permission(
+        request,
+        workspace=workspace,
+    )
+
+    if result.decision == Decision.DENY:
+        raise ToolPermissionError(result.reason)
+
+    # WRITE 必须留到生成 Diff 后由用户确认。
+    if result.decision != Decision.ASK or result.target is None:
+        raise ToolPermissionError(
+            "无法确认写入目标或权限。"
+        )
+
+    # 准备文件快照前，仍然需要满足读取权限。
+    read_request = PermissionRequest(
+        action=Action.READ,
+        path=request.path,
+    )
+
+    read_target = _authorize(
+        read_request,
+        workspace=workspace,
+        events=events,
+    )
+
+    if read_target != result.target:
+        raise ToolPermissionError(
+            "读取目标与写入目标不一致。"
+        )
+
+    return result.target
 
 def execute_tool_call(
     call: ToolCall,
     *,
     workspace: Path,
     events: AgentEvents | None = None,
+    changes: ChangeManager | None = None,
 ) -> ChatCompletionToolMessageParam:
     """统一完成工具参数校验、权限检查、执行和结果回传。"""
 
@@ -98,14 +141,25 @@ def execute_tool_call(
         # 执行器不需要根据工具名称分别编写判断逻辑。
         request = tool.permission_request()
 
-        # 第三步：统一检查权限，必要时请求用户授权。
-        # 权限被拒绝时抛出 ToolPermissionError，
-        # 直接进入下方的 except，不执行工具。
-        target = _authorize(
-            request,
-            workspace=workspace,
-            events=events,
-        )
+        # 写入操作先检查目标和读取权限，生成 Diff 后再确认写入。
+        if request.action == Action.WRITE:
+            if not isinstance(tool, FileChangeTool):
+                raise ToolPermissionError(
+                    "写入工具必须经过文件修改审批流程。"
+                )
+
+            target = _prepare_write_target(
+                request,
+                workspace=workspace,
+                events=events,
+            )
+
+        else:
+            target = _authorize(
+                request,
+                workspace=workspace,
+                events=events,
+            )
 
         # 第四步：只有获得授权后，才通知 CLI 工具即将执行。
         events.on_tool_started(
@@ -114,16 +168,12 @@ def execute_tool_call(
         )
 
         # 第五步：为本次工具调用创建独立的运行时上下文。
-        #
-        # workspace 来自用户启动时指定的工作区。
-        # target 来自上面的 _authorize() 权限检查结果。
-        # events 来自 Agent Loop，负责事件通知和用户交互。
-        #
-        # 以上三个对象都由程序提供，模型无法通过 JSON 参数修改。
+        # 运行时上下文由程序构造，不允许模型通过工具参数指定。
         context = ToolContext(
             workspace=workspace,
             target=target,
             events=events,
+            changes=changes,
         )
 
         # 第六步：将上下文交给具体工具。

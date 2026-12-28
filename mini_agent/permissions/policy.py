@@ -71,9 +71,8 @@ def evaluate_permission(
 ) -> PermissionResult:
     """根据工具请求和工作区做出权限决策。"""
 
-    # 当前阶段开放目录浏览和文件读取。
-    # WRITE、EXECUTE 等尚未实现的操作仍然默认拒绝。
-    if request.action not in (Action.LIST, Action.READ):
+    # 文件写入需要经过 Diff 审批，命令执行暂未开放。
+    if request.action not in (Action.LIST, Action.READ, Action.WRITE):
         return PermissionResult(
             decision=Decision.DENY,
             reason="当前不允许执行此类操作。",
@@ -130,7 +129,7 @@ def evaluate_permission(
         if _matches_patterns(candidate.name, DENY_PATTERNS):
             return PermissionResult(
                 decision=Decision.DENY,
-                reason="禁止读取敏感文件。",
+                reason="禁止访问敏感文件。",
             )
 
     # 执行到这里，说明目标已经通过以下检查：
@@ -147,6 +146,13 @@ def evaluate_permission(
             target=target,
         )
 
+    # 写入必须确认具体修改内容，不能通过读取白名单自动放行。
+    if request.action == Action.WRITE:
+        return PermissionResult(
+            decision=Decision.ASK,
+            reason="写入文件前需要确认修改差异。",
+            target=target,
+        )
 
     # 只有原始文件名和实际文件名都命中允许规则，
     # 才直接放行，避免通过别名获得更宽松的权限。

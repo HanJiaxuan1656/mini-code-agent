@@ -14,6 +14,7 @@ from mini_agent.llm.schemas import (
 )
 from mini_agent.agent.events import AgentEvents
 from mini_agent.tools.definitions import TOOL_DEFINITIONS
+from mini_agent.changes.manager import ChangeManager
 
 
 class MaxStepsExceededError(Exception):
@@ -68,6 +69,7 @@ async def run_agent(
     *,
     workspace: Path | None,
     events: AgentEvents | None = None,
+    changes: ChangeManager | None = None,
     max_steps: int = 200,
 ) -> None:
     """执行一轮任务，在临时 messages 中保存完整消息。"""
@@ -110,10 +112,12 @@ async def run_agent(
         messages.append(build_assistant_message(result))
 
         for call in result.tool_calls:
-            # 执行器知道参数是否有效、读取是否成功，所以由它报告工具事件。
+            # 执行器负责执行工具并报告工具事件。
             tool_message = execute_tool_call(
                 call,
                 workspace=workspace,
                 events=events,
+                changes=changes,
             )
+
             messages.append(tool_message)

@@ -27,7 +27,7 @@ ASK_CALL = ToolCall("config", "read_file", '{"path":"config.yaml"}')
     PermissionRequest(Action.READ, ".ENV.local"),
     PermissionRequest(Action.READ, "backup/server.PEM"),
     PermissionRequest(Action.READ, "nested/.git/README.md"),
-    PermissionRequest(Action.WRITE, "main.py"),
+    PermissionRequest(Action.WRITE, ".env"),
     PermissionRequest(Action.EXECUTE),
     PermissionRequest(Action.READ),
     PermissionRequest(Action.READ, ".env.md"),
@@ -39,6 +39,12 @@ def test_denied_requests_have_no_target(tmp_path, request_data):
     result = evaluate_permission(request_data, workspace=tmp_path)
     assert result.decision == Decision.DENY
     assert result.target is None
+
+
+def test_write_requires_preview_even_for_readable_file(tmp_path):
+    result = evaluate_permission(PermissionRequest(Action.WRITE, "main.py"), workspace=tmp_path)
+    assert result.decision == Decision.ASK
+    assert result.target == tmp_path.resolve() / "main.py"
 
 
 def test_no_approval_without_interaction(tmp_path, monkeypatch):

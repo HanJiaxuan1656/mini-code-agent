@@ -125,7 +125,7 @@ def test_denied_read_does_not_interrupt_batch(tmp_path):
 
     denied, allowed = client.requests[1][0][2:]
     assert denied["role"] == "tool" and denied["tool_call_id"] == "private"
-    assert "禁止读取敏感文件" in denied["content"]
+    assert "禁止访问敏感文件" in denied["content"]
     assert allowed == {"role": "tool", "tool_call_id": "public", "content": "公开说明"}
     assert "PRIVATE_MARKER" not in repr(messages)
     events.confirm_permission.assert_not_called()
@@ -135,7 +135,7 @@ def test_denied_read_does_not_interrupt_batch(tmp_path):
 def test_last_step_stops_before_executing_another_tool(tmp_path, monkeypatch):
     executed = []
 
-    def record_call(call, *, workspace, events=None):
+    def record_call(call, *, workspace, events=None, changes=None):
         executed.append(call.id)
         return {"role": "tool", "tool_call_id": call.id, "content": "已读"}
 
@@ -187,7 +187,7 @@ def test_cli_summarizes_each_turn_and_handles_usage_locally(tmp_path, monkeypatc
         run_cli(runner, client, workspace=tmp_path)
 
     out = capsys.readouterr().out
-    assert "offline-model" in out and "Agent · 只读" in out
+    assert "offline-model" in out and "Agent · 写入需确认" in out
     assert out.index("Read(note.md)") < out.index("执行成功") < out.index("● 已读")
     assert "read_file 失败" not in out and "[步骤 " not in out
     assert out.count(" 步 · ") == 2
@@ -236,3 +236,34 @@ def test_spinner_stops_on_tool_step_first_text_and_cleanup(capsys):
     # 前缀由 Rich 输出，正文由内置 print 流式输出。
     assert sum(c.args == ("● ",) for c in console.print.call_args_list) == 1
     assert capsys.readouterr().out == "你好\n  第二行\n"
+
+
+def test_cli_write_then_undo_across_turns(tmp_path, monkeypatch):
+    """预设模型决策和用户授权，验证真实写入、消息回传与跨轮撤销。"""
+    path = tmp_path / "main.py"
+    path.write_bytes(b"old")
+    write = ToolCall("w", "write_file", '{"path":"main.py","content":"new"}')
+    client = ScriptedClient(
+        [StreamFinished("tool_calls", tool_calls=(write,))],
+        [TextDelta("完成"), STOP],
+        [TextDelta("下一轮"), STOP],
+        [TextDelta("收到"), STOP],
+    )
+    inputs = iter(["修改", "继续", "/undo", "查看", "/exit"])
+
+    def read_input(prompt):
+        value = next(inputs)
+        if value == "/undo":
+            assert path.read_bytes() == b"new"
+        return value
+
+    monkeypatch.setattr("builtins.input", read_input)
+    monkeypatch.setattr(TurnDisplay, "confirm_file_change", lambda self, change: True)
+    with asyncio.Runner() as runner:
+        run_cli(runner, client, workspace=tmp_path)
+    assert path.read_bytes() == b"old"
+    assert len(client.requests) == 4
+    result = client.requests[1][0][-1]
+    assert result["role"] == "tool" and result["tool_call_id"] == "w"
+    assert "已成功修改" in result["content"]
+    assert "/undo" in client.requests[-1][0][-2]["content"]

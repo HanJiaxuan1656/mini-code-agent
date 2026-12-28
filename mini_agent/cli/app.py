@@ -15,6 +15,8 @@ from mini_agent.llm.exceptions import (
     IncompleteResponseError,
     LLMError,
 )
+from mini_agent.changes.manager import ChangeManager
+from mini_agent.tools.exceptions import ToolError
 
 
 def run_cli(
@@ -27,6 +29,9 @@ def run_cli(
     """启动终端对话循环，维护当前会话历史。"""
 
     history: list[ChatCompletionMessageParam] = []
+
+    # 修改记录需要跨越多轮对话，因此在会话开始时创建一次。
+    changes = ChangeManager(workspace) if workspace is not None else None
 
     # 普通终端输出
     console = Console(
@@ -95,6 +100,41 @@ def run_cli(
             )
             continue
 
+        if user_input == "/undo":
+            if changes is None:
+                console.print(
+                    "  当前未指定工作区，无法撤销文件修改。",
+                    style="yellow",
+                )
+                continue
+
+            try:
+                changes.undo()
+
+            except ToolError as exc:
+                error_console.print(
+                    f"  撤销失败：{exc}",
+                    style="red",
+                    markup=False,
+                )
+
+            else:
+                console.print(
+                    "  已撤销最近一次文件修改。",
+                    style="green",
+                )
+
+                # 同步文件状态变化，避免模型继续依赖撤销前的内容。
+                history.append({
+                    "role": "user",
+                    "content": (
+                        "我已通过本地 /undo 命令撤销最近一次成功的文件修改。"
+                        "后续涉及该文件时，请重新读取当前内容。"
+                    ),
+                })
+
+            continue
+
         user_message: ChatCompletionMessageParam = {
             "role": "user",
             "content": user_input,
@@ -122,6 +162,7 @@ def run_cli(
                     messages=messages,
                     workspace=workspace,
                     events=display,
+                    changes=changes,
                 )
             )
 

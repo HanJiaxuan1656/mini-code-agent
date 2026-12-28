@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mini_agent.agent.events import AgentEvents
-
+from mini_agent.changes.manager import ChangeManager
 
 @dataclass(frozen=True)
 class ToolContext:
@@ -36,3 +36,6 @@ class ToolContext:
     # 当工具执行过程中需要额外授权时，
     # 可以通过该接口请求交互层处理。
     events: AgentEvents
+
+    # 同一个工作区会话共享修改管理器，以保留最近一次撤销记录。
+    changes: ChangeManager | None = None

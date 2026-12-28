@@ -15,6 +15,7 @@ from mini_agent.permissions.schemas import (
     PermissionRequest,
     PermissionResult,
 )
+from mini_agent.changes.manager import FileChange
 
 
 def _brief(value: str, limit: int = 100) -> str:
@@ -73,7 +74,7 @@ def print_welcome(
 
     info.add_row("  模型", Text(model))
 
-    mode = "Agent · 只读" if workspace else "普通对话"
+    mode = "Agent · 写入需确认" if workspace else "普通对话"
 
     info.add_row("  模式", mode)
 
@@ -84,8 +85,13 @@ def print_welcome(
 
     console.print()
 
+    commands = "  /usage 查看用量    /exit 退出"
+
+    if workspace is not None:
+        commands = "  /undo 撤销修改    " + commands.strip()
+
     console.print(
-        "  /usage 查看用量    /exit 退出",
+        commands,
         style="dim",
     )
 
@@ -335,6 +341,87 @@ class TurnDisplay(AgentEvents):
 
         # 只有明确肯定才允许执行。
         # 直接回车、输入 n 或其他内容都视为拒绝。
+        return answer in {"y", "yes"}
+
+    def confirm_file_change(
+        self,
+        change: FileChange,
+    ) -> bool:
+        """展示文件修改差异，并获取用户的明确确认。"""
+
+        self._stop_waiting()
+
+        # 无法进行交互或展示预览时，默认拒绝写入。
+        if not sys.stdin.isatty() or not self.console.is_terminal:
+            return False
+
+        operation = "修改文件" if change.before.existed else "创建文件"
+
+        self.console.print()
+        self.console.print(
+            f"  ⚠ {operation}",
+            style="bold yellow",
+        )
+
+        self.console.print(
+            f"  请求路径：{change.request_path!r}",
+            markup=False,
+        )
+
+        self.console.print(
+            f"  实际目标：{str(change.before.path)!r}",
+            markup=False,
+        )
+
+        self.console.print()
+        self.console.print(
+            "  修改预览",
+            style="bold cyan",
+        )
+
+        for line in change.diff.split("\n"):
+            if line.startswith(("--- ", "+++ ")):
+                style = "bold"
+
+            elif line.startswith("@@"):
+                style = "cyan"
+
+            elif line.startswith("+"):
+                style = "green"
+
+            elif line.startswith("-"):
+                style = "red"
+
+            else:
+                style = "dim"
+
+            # 将控制字符转为可见文本，避免文件内容影响终端显示。
+            visible = "".join(
+                char if char.isprintable() or char == "\t"
+                else repr(char)[1:-1]
+                for char in line.removesuffix("\r")
+            )
+
+            self.console.print(
+                Text(visible, style=style),
+                soft_wrap=True,
+            )
+
+        self.console.print()
+        self.console.print(
+            "  是否应用以上修改？[y/N] ",
+            style="bold yellow",
+            markup=False,
+            end="",
+        )
+
+        try:
+            answer = input("").strip().lower()
+
+        except EOFError:
+            self.console.print()
+            return False
+
         return answer in {"y", "yes"}
 
     def confirm_batch_read(

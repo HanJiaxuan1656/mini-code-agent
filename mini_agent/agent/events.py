@@ -4,6 +4,7 @@ from mini_agent.permissions.schemas import (
     PermissionRequest,
     PermissionResult,
 )
+from mini_agent.changes.manager import FileChange
 
 class AgentEvents:
     """Agent 提供的通知接口。调用方按需重写方法。"""
@@ -27,6 +28,15 @@ class AgentEvents:
         # 默认情况下没有真实用户交互能力。
         # 例如离线调用 Agent Loop 或后台运行时，
         # 不能因为缺少确认界面就自动获得操作权限。
+        return False
+
+    def confirm_file_change(
+        self,
+        change: FileChange,
+    ) -> bool:
+        """展示文件修改差异，请求用户确认本次写入。"""
+
+        # 非交互环境默认拒绝写入。
         return False
 
     def confirm_batch_read(
