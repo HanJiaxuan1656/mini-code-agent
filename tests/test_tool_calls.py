@@ -31,11 +31,11 @@ def offline_client(monkeypatch, respond):
 
 def test_read_file_round_trip(monkeypatch, tmp_path):
     """两次模拟请求之间，实际读取临时文件并回传匹配的结果。"""
-    (tmp_path / "note.txt").write_text("第一章", encoding="utf-8")
-    user = {"role": "user", "content": "读取 note.txt"}
+    (tmp_path / "note.md").write_text("第一章", encoding="utf-8")
+    user = {"role": "user", "content": "读取 note.md"}
     call = {
         "id": "c1", "type": "function",
-        "function": {"name": "read_file", "arguments": '{"path":"note.txt"}'},
+        "function": {"name": "read_file", "arguments": '{"path":"note.md"}'},
     }
 
     def respond(body):

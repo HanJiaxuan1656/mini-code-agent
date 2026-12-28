@@ -1,6 +1,7 @@
 from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
+import sys
 
 from rich import box
 from rich.console import Console
@@ -10,6 +11,10 @@ from rich.text import Text
 
 from mini_agent.agent.events import AgentEvents
 from mini_agent.llm.usage import SessionUsage
+from mini_agent.permissions.schemas import (
+    PermissionRequest,
+    PermissionResult,
+)
 
 
 def _brief(value: str, limit: int = 100) -> str:
@@ -262,6 +267,75 @@ class TurnDisplay(AgentEvents):
             style="dim",
             markup=False,
         )
+
+    def confirm_permission(
+        self,
+        request: PermissionRequest,
+        result: PermissionResult,
+    ) -> bool:
+        """在终端中询问用户是否允许本次操作。"""
+
+        # 确保等待动画已经结束，避免影响用户输入。
+        self._stop_waiting()
+
+        # 没有交互式终端时，不从重定向输入中读取授权指令。
+        # 例如管道或后台任务不能自动批准敏感操作。
+        if not sys.stdin.isatty():
+            return False
+
+        self.console.print()
+
+        self.console.print(
+            "  ⚠ 需要用户授权",
+            style="bold yellow",
+        )
+
+        self.console.print(
+            f"  操作类型：{request.action.value}",
+        )
+
+        # !r 使用 repr() 展示字符串，
+        # 避免路径中的换行符等控制字符干扰授权提示。
+        if request.path is not None:
+            self.console.print(
+                f"  请求路径：{request.path!r}",
+                markup=False,
+            )
+
+        # 同时展示解析后的真实目标。
+        # 如果原始路径是符号链接，用户可以看到实际操作对象。
+        if result.target is not None:
+            self.console.print(
+                f"  实际目标：{str(result.target)!r}",
+                markup=False,
+            )
+
+        self.console.print(
+            f"  申请原因：{result.reason}",
+            markup=False,
+        )
+
+        self.console.print()
+
+        self.console.print(
+            "  是否允许本次操作？[y/N] ",
+            style="bold yellow",
+            end="",
+        )
+
+        try:
+            # 去除首尾空格并统一为小写。
+            # 用户输入 Y、y、YES 或 yes 均表示明确允许。
+            answer = input("").strip().lower()
+
+        except EOFError:
+            # 输入流关闭，无法获得用户授权。
+            self.console.print()
+            return False
+
+        # 只有明确肯定才允许执行。
+        # 直接回车、输入 n 或其他内容都视为拒绝。
+        return answer in {"y", "yes"}
 
     def on_tool_started(
             self,

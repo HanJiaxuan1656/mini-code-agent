@@ -1,3 +1,8 @@
+from mini_agent.permissions.schemas import (
+    PermissionRequest,
+    PermissionResult,
+)
+
 class AgentEvents:
     """Agent 提供的通知接口。调用方按需重写方法。"""
 
@@ -9,6 +14,18 @@ class AgentEvents:
 
     def on_step_finished(self, finish_reason: str) -> None:
         pass
+
+    def confirm_permission(
+        self,
+        request: PermissionRequest,
+        result: PermissionResult,
+    ) -> bool:
+        """请求用户确认本次工具操作是否允许执行。"""
+
+        # 默认情况下没有真实用户交互能力。
+        # 例如离线调用 Agent Loop 或后台运行时，
+        # 不能因为缺少确认界面就自动获得操作权限。
+        return False
 
     def on_tool_started(
         self,

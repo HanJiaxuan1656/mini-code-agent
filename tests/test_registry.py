@@ -6,35 +6,41 @@ import pytest
 from mini_agent.agent.events import AgentEvents
 from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.llm.schemas import ToolCall
+from mini_agent.permissions.schemas import Action, PermissionRequest
 from mini_agent.tools.base import Tool
 from mini_agent.tools.read_file import ReadFileTool
 from mini_agent.tools.registry import ToolRegistry
 
 
-class EchoTool(Tool):
-    """仅供测试使用，故意采用与 read_file 不同的参数。"""
+class FileNameTool(Tool):
+    """测试第二种参数结构。当前策略只授权读取，因此用 source 声明文件目标。"""
 
-    tool_name = "echo"
-    description = "返回输入文本"
-    text: str
+    tool_name = "file_name"
+    description = "返回授权目标的文件名"
+    source: str
 
-    def execute(self, *, workspace: Path) -> str:
-        return self.text
+    def permission_request(self) -> PermissionRequest:
+        return PermissionRequest(Action.READ, self.source)
+
+    def execute(self, *, target: Path | None) -> str:
+        assert target is not None and target.is_absolute()
+        return target.name
 
 
 def test_dispatch_second_tool_from_same_registry(monkeypatch, tmp_path):
-    registry = ToolRegistry(ReadFileTool, EchoTool)
+    registry = ToolRegistry(ReadFileTool, FileNameTool)
     monkeypatch.setattr("mini_agent.agent.tool_executor.TOOL_REGISTRY", registry)
     functions = {t["function"]["name"]: t["function"] for t in registry.definitions()}
-    assert set(functions) == {"read_file", "echo"}
-    assert set(functions["echo"]["parameters"]["properties"]) == {"text"}
+    assert set(functions) == {"read_file", "file_name"}
+    assert set(functions["file_name"]["parameters"]["properties"]) == {"source"}
 
     events = Mock(spec=AgentEvents)
-    call = ToolCall("c2", "echo", '{"text":"第二个工具"}')
+    call = ToolCall("c2", "file_name", '{"source":"docs/说明.md"}')
     message = execute_tool_call(call, workspace=tmp_path, events=events)
-    assert message == {"role": "tool", "tool_call_id": "c2", "content": "第二个工具"}
-    events.on_tool_started.assert_called_once_with("echo", "")
-    events.on_tool_finished.assert_called_once_with("echo", None)
+    assert message == {"role": "tool", "tool_call_id": "c2", "content": "说明.md"}
+    events.confirm_permission.assert_not_called()
+    events.on_tool_started.assert_called_once_with("file_name", "")
+    events.on_tool_finished.assert_called_once_with("file_name", None)
 
 
 def test_duplicate_registration_fails_at_startup():

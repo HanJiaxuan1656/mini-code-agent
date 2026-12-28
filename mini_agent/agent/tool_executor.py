@@ -4,8 +4,72 @@ from openai.types.chat import ChatCompletionToolMessageParam
 
 from mini_agent.agent.events import AgentEvents
 from mini_agent.llm.schemas import ToolCall
+from mini_agent.permissions.policy import evaluate_permission
+from mini_agent.permissions.schemas import (
+    Decision,
+    PermissionRequest,
+)
 from mini_agent.tools.definitions import TOOL_REGISTRY
-from mini_agent.tools.exceptions import ToolError
+from mini_agent.tools.exceptions import (
+    ToolError,
+    ToolPermissionError,
+)
+
+
+def _authorize(
+    request: PermissionRequest,
+    *,
+    workspace: Path,
+    events: AgentEvents,
+) -> Path | None:
+    """统一处理权限决策，返回获得授权的目标路径。"""
+
+    # 权限模块负责检查工作区边界、敏感文件和操作类型。
+    # 它不直接与用户交互。
+    result = evaluate_permission(
+        request,
+        workspace=workspace,
+    )
+
+    # 明确禁止的操作直接拒绝，不允许模型或用户临时放行。
+    if result.decision == Decision.DENY:
+        raise ToolPermissionError(result.reason)
+
+    # 需要授权的操作由交互层向用户询问。
+    if result.decision == Decision.ASK:
+
+        allowed = events.confirm_permission(
+            request,
+            result,
+        )
+
+        # 只有明确返回 True 才认为授权成功。
+        if allowed is not True:
+            raise ToolPermissionError(
+                "用户未授权本次操作。"
+            )
+
+        # 用户思考期间，文件或符号链接可能发生变化。
+        # 再次检查请求，确认实际目标和权限决策没有改变。
+        checked = evaluate_permission(
+            request,
+            workspace=workspace,
+        )
+
+        if checked != result:
+            raise ToolPermissionError(
+                "授权期间目标或权限发生变化，请重新请求。"
+            )
+
+    elif result.decision != Decision.ALLOW:
+        # 防止未来增加新的决策类型后，
+        # 执行器因为没有处理而意外放行。
+        raise ToolPermissionError(
+            "无法识别权限决策。"
+        )
+
+    # 当前操作已被直接允许，或者已经获得用户授权。
+    return result.target
 
 
 def execute_tool_call(
@@ -14,34 +78,48 @@ def execute_tool_call(
     workspace: Path,
     events: AgentEvents | None = None,
 ) -> ChatCompletionToolMessageParam:
-    """通过工具注册表执行模型请求的工具调用。"""
+    """统一完成工具参数校验、权限检查、执行和结果回传。"""
 
-    # 离线调用可以省略展示对象。默认的事件方法留空，后面仍可统一发送通知。
+    # 没有提供交互对象时使用默认实现。
+    # 默认实现无法确认权限，因此 ASK 操作会被拒绝。
     if events is None:
         events = AgentEvents()
 
     try:
-        # prepare() 返回已校验的工具实例。校验失败会直接跳到 except，
-        # 因此这次调用会有失败通知，但不会触发开始通知或执行文件操作。
+        # 第一步：查找工具、解析 JSON、校验参数，
+        # 最终得到保存了本次调用参数的工具实例。
         tool = TOOL_REGISTRY.prepare(
             name=call.name,
             arguments=call.arguments,
         )
 
-        # CLI 只接收工具选出的摘要，例如文件路径。完整参数留给工具实例。
+        # 第二步：由具体工具描述自己希望执行的操作。
+        # 执行器不需要根据工具名称分别编写判断逻辑。
+        request = tool.permission_request()
+
+        # 第三步：统一检查权限，必要时请求用户授权。
+        # 权限被拒绝时抛出 ToolPermissionError，
+        # 直接进入下方的 except，不执行工具。
+        target = _authorize(
+            request,
+            workspace=workspace,
+            events=events,
+        )
+
+        # 第四步：只有获得授权后，才通知 CLI 工具即将执行。
         events.on_tool_started(
             call.name,
             tool.summary(),
         )
 
-        # 实例已经保存本次调用的参数，执行器只需额外提供工作区。
+        # 第五步：将实际获得授权的目标路径交给工具。
         content = tool.execute(
-            workspace=workspace,
+            target=target,
         )
 
     except ToolError as exc:
-        # 同一条可预期的错误有两个接收方。CLI 展示失败原因，
-        # 模型在下一步收到带调用 ID 的工具消息，可以据此调整请求。
+        # 参数错误、权限错误和工具执行错误都属于 ToolError。
+        # 它们只导致当前工具调用失败，不中断同批其他调用。
         error = str(exc)
 
         events.on_tool_finished(
@@ -49,16 +127,20 @@ def execute_tool_call(
             error,
         )
 
+        # 权限拒绝也需要返回给模型，
+        # 模型可以根据失败原因调整后续操作。
         content = f"工具执行失败：{error}"
 
     else:
-        # try 正常结束才报告成功。即使读到的文件正文含有“失败”字样也不影响判断。
+        # 参数校验、权限检查和实际执行全部成功后，
+        # 才向 CLI 报告工具执行成功。
         events.on_tool_finished(
             call.name,
             None,
         )
 
-    # 同一步可能多次调用同名工具，模型用 tool_call_id 匹配每个请求与结果。
+    # 无论成功还是失败，都必须保留原始调用 ID。
+    # 模型通过 tool_call_id 将结果与请求对应起来。
     return {
         "role": "tool",
         "tool_call_id": call.id,

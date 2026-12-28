@@ -1,20 +1,26 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from stat import S_ISREG
 from typing import ClassVar
 
 from pydantic import Field
 
+from mini_agent.permissions.policy import evaluate_permission
+from mini_agent.permissions.schemas import (
+    Action,
+    Decision,
+    PermissionRequest,
+)
 from mini_agent.tools.base import Tool
-from collections.abc import Iterator
-from contextlib import contextmanager
-from pathlib import Path
-from stat import S_ISDIR, S_ISREG
-
 from mini_agent.tools.exceptions import (
     ToolExecutionError,
     ToolInputError,
     ToolPermissionError,
 )
 
-# 单次最多读取 64 KiB，避免大文件占用过多内存和模型上下文
+
+# 单次最多读取 64 KiB，避免大文件占用过多内存和模型上下文。
 MAX_FILE_BYTES = 64 * 1024
 
 
@@ -23,7 +29,7 @@ def _translate_file_errors(subject: str) -> Iterator[None]:
     """将文件系统及文本解码异常转换为工具异常。"""
 
     try:
-        # 执行 with 代码块中的文件操作
+        # 执行 with 代码块中的文件操作。
         yield
 
     except FileNotFoundError as exc:
@@ -47,95 +53,114 @@ def _translate_file_errors(subject: str) -> Iterator[None]:
         ) from exc
 
     except OSError as exc:
-        # 处理其他未单独分类的文件系统异常
         raise ToolExecutionError(
             f"{subject}访问失败：{type(exc).__name__}"
         ) from exc
 
 
-# 模型给出相对路径 path，执行器提供用户选定的 workspace。
-# 即使调用方绕过 ReadFileTool 直接调用本函数，也要检查实际读取范围。
-def read_file(path: str, *, workspace: Path) -> str:
-    """读取指定工作区内的 UTF-8 文本文件。"""
+def _read_checked_file(target: Path) -> str:
+    """读取已经通过权限检查的目标文件。"""
 
-    # min_length=1 仍允许纯空白字符串。这里只用 strip() 判断是否为空，
-    # 后续仍用原始 path，保留文件名中有意义的空格。
-    if not path.strip():
-        raise ToolInputError("文件路径不能为空。")
-    # 文件路径不能包含空字节，否则底层文件操作可能抛出 ValueError
-    if "\x00" in path:
-        raise ToolInputError("文件路径不能包含空字节。")
-
-    relative_path = Path(path)
-
-    # 只允许相对路径，拒绝绝对路径及带盘符的路径
-    if relative_path.anchor:
-        raise ToolInputError("只允许使用相对路径。")
-
-    # 工作区由程序提供，必须真实存在且为目录
-    with _translate_file_errors("工作区"):
-        root = workspace.resolve(strict=True)
-
-        if not S_ISDIR(root.stat().st_mode):
-            raise ToolExecutionError("工作区不是目录。")
-
-    # 将文件系统异常统一转换为工具异常
+    # 这个内部函数只负责实际文件读取。
+    # 调用方需要保证 target 已经通过权限检查。
     with _translate_file_errors("目标文件"):
 
-        # 相对路径也可能通过 .. 或符号链接指向工作区外，先解析再判断归属。
-        target = (root / relative_path).resolve()
-
-        # 检查解析后的实际路径是否仍位于工作区内
-        if not target.is_relative_to(root):
-            raise ToolPermissionError(
-                "禁止读取工作区以外的文件。"
-            )
-
-        # 获取文件元数据，文件不存在时由上下文管理器处理
+        # 获取文件元数据，文件不存在时由上下文管理器处理。
         file_stat = target.stat()
 
-        # 只允许读取普通文件
+        # 只允许读取普通文件，避免将目录等特殊对象当成文本文件。
         if not S_ISREG(file_stat.st_mode):
-            raise ToolInputError(f"目标不是普通文件：{path}")
+            raise ToolInputError("目标不是普通文件。")
 
-        # 多读 1 字节就能区分“恰好达到上限”和“超过上限”，无需载入整个大文件。
+        # 多读取 1 字节，用于判断文件是否超过读取限制。
+        # 即使文件非常大，也不会一次性全部载入内存。
         with target.open("rb") as file:
             data = file.read(MAX_FILE_BYTES + 1)
 
         if len(data) > MAX_FILE_BYTES:
-            raise ToolExecutionError("文件过大，超过单次读取限制。")
+            raise ToolExecutionError(
+                "文件过大，超过单次读取限制。"
+            )
 
-        # 解码失败时由上下文管理器转换异常
+        # 解码异常由 _translate_file_errors() 统一处理。
         return data.decode("utf-8")
+
+
+def read_file(path: str, *, workspace: Path) -> str:
+    """提供可以独立调用的文件读取入口。"""
+
+    # 直接调用 read_file() 时没有经过 ToolExecutor，
+    # 因此这个入口也必须执行权限检查。
+    request = PermissionRequest(
+        action=Action.READ,
+        path=path,
+    )
+
+    result = evaluate_permission(
+        request,
+        workspace=workspace,
+    )
+
+    # 独立调用时没有 CLI 授权回调。
+    # 明确禁止的操作直接拒绝，需要询问的操作也不能自动放行。
+    if result.decision == Decision.DENY:
+        raise ToolPermissionError(result.reason)
+
+    if result.decision == Decision.ASK:
+        raise ToolPermissionError(
+            "读取该文件需要用户授权。"
+        )
+
+    # 防止权限模块返回不完整的允许结果。
+    if result.decision != Decision.ALLOW or result.target is None:
+        raise ToolPermissionError(
+            "未获得有效的文件读取权限。"
+        )
+
+    return _read_checked_file(result.target)
 
 
 class ReadFileTool(Tool):
     """读取工作区内文本文件的工具。"""
 
-    # 工具名称和描述由程序定义
     tool_name: ClassVar[str] = "read_file"
 
     description: ClassVar[str] = (
         "读取工作区内的 UTF-8 文本文件。"
         "path 必须是相对于工作区根目录的相对路径。"
+        "部分文件需要用户授权，敏感文件禁止读取。"
     )
 
-    # path 是模型唯一需要提供的字段。没有默认值，所以它是必填项。
-    # Pydantic 负责检查类型和最小长度，read_file() 结合实际工作区检查路径。
+    # 模型仍然只需要提供 path。
+    # workspace 和经过权限检查的 target 都由程序控制。
     path: str = Field(
         min_length=1,
         description="相对于工作区根目录的文件路径。",
     )
 
     def summary(self) -> str:
-        """终端展示时只显示文件路径。"""
+        """返回适合在终端展示的文件路径。"""
 
         return self.path
 
-    def execute(self, *, workspace: Path) -> str:
-        """调用已有的文件读取函数。"""
+    def permission_request(self) -> PermissionRequest:
+        """声明本次工具调用希望读取哪个文件。"""
 
-        return read_file(
-            self.path,
-            workspace=workspace,
+        # self.path 来自经过 Pydantic 校验的模型参数。
+        # 这里只负责描述操作，不决定是否允许读取。
+        return PermissionRequest(
+            action=Action.READ,
+            path=self.path,
         )
+
+    def execute(self, *, target: Path | None) -> str:
+        """使用执行器传入的已授权目标路径读取文件。"""
+
+        # 文件读取工具必须存在具体目标。
+        # 如果执行器没有提供目标，不能退回使用 self.path。
+        if target is None:
+            raise ToolPermissionError(
+                "缺少经过授权的文件路径。"
+            )
+
+        return _read_checked_file(target)

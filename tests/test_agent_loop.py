@@ -5,6 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
+from mini_agent.agent.events import AgentEvents
 from mini_agent.agent.loop import MaxStepsExceededError, run_agent
 from mini_agent.cli.app import run_cli
 from mini_agent.cli.display import TurnDisplay
@@ -15,7 +16,7 @@ from mini_agent.tools.definitions import TOOL_DEFINITIONS
 
 
 READ_NOTE = StreamFinished("tool_calls", tool_calls=(
-    ToolCall("call_1", "read_file", '{"path":"note.txt"}'),
+    ToolCall("call_1", "read_file", '{"path":"note.md"}'),
 ))
 STOP = StreamFinished("stop")
 
@@ -41,7 +42,7 @@ class ScriptedClient:
 
 
 def run_turn(client, workspace, *, max_steps=2):
-    messages = [{"role": "user", "content": "读取 note.txt"}]
+    messages = [{"role": "user", "content": "读取 note.md"}]
     asyncio.run(
         run_agent(client, messages, workspace=workspace, max_steps=max_steps)
     )
@@ -49,7 +50,7 @@ def run_turn(client, workspace, *, max_steps=2):
 
 
 def test_last_step_can_answer_with_file_content(tmp_path):
-    (tmp_path / "note.txt").write_text("蓝色", encoding="utf-8")
+    (tmp_path / "note.md").write_text("蓝色", encoding="utf-8")
     client = ScriptedClient([READ_NOTE], [TextDelta("蓝"), TextDelta("色"), STOP])
     messages = run_turn(client, tmp_path)
 
@@ -79,7 +80,13 @@ def test_multiple_tool_calls_and_error_recovery(tmp_path):
     ))
     client = ScriptedClient([first], [correction], [TextDelta("使用 FastAPI。"), STOP])
     messages = [{"role": "user", "content": "读取 README.md 和 requirements.txt。"}]
-    asyncio.run(run_agent(client, messages, workspace=tmp_path, max_steps=3))
+    # 拼错的 requirement.txt 需要授权。模拟同意后才会真正检查文件是否存在，
+    # 以免把“未授权”当成 S12 要验证的“文件不存在”。
+    events = Mock(spec=AgentEvents)
+    events.confirm_permission.return_value = True
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, max_steps=3, events=events))
+    events.confirm_permission.assert_called_once()
+    assert events.confirm_permission.call_args.args[0].path == "requirement.txt"
 
     # 对比每次请求的快照，确认同批的两个结果都在第二次请求之前写入。
     assert len(client.requests) == 3
@@ -101,6 +108,28 @@ def test_multiple_tool_calls_and_error_recovery(tmp_path):
     assert len(third_request) == 6
     assert messages == [*third_request, {"role": "assistant", "content": "使用 FastAPI。"}]
     assert client.usage.retry_count == 0
+
+
+def test_denied_read_does_not_interrupt_batch(tmp_path):
+    """同批拒绝和成功都要按原 ID 进入下一次模型请求，敏感内容不能进入历史。"""
+    (tmp_path / ".env").write_text("PRIVATE_MARKER", encoding="utf-8")
+    (tmp_path / "README.md").write_text("公开说明", encoding="utf-8")
+    batch = StreamFinished("tool_calls", tool_calls=(
+        ToolCall("private", "read_file", '{"path":".env"}'),
+        ToolCall("public", "read_file", '{"path":"README.md"}'),
+    ))
+    client = ScriptedClient([batch], [TextDelta("结束"), STOP])
+    messages = [{"role": "user", "content": "读取两个文件"}]
+    events = Mock(spec=AgentEvents)
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events))
+
+    denied, allowed = client.requests[1][0][2:]
+    assert denied["role"] == "tool" and denied["tool_call_id"] == "private"
+    assert "禁止读取敏感文件" in denied["content"]
+    assert allowed == {"role": "tool", "tool_call_id": "public", "content": "公开说明"}
+    assert "PRIVATE_MARKER" not in repr(messages)
+    events.confirm_permission.assert_not_called()
+    events.on_tool_started.assert_called_once_with("read_file", "README.md")
 
 
 def test_last_step_stops_before_executing_another_tool(tmp_path, monkeypatch):
@@ -126,7 +155,7 @@ def test_without_workspace_rejects_unexpected_tool_call():
 
 
 def test_cli_discards_incomplete_turn_and_keeps_previous_history(tmp_path, monkeypatch):
-    user_inputs = iter(["第一轮", "读取 note.txt", "继续", "/exit"])
+    user_inputs = iter(["第一轮", "读取 note.md", "继续", "/exit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(user_inputs))
     client = ScriptedClient(
         [TextDelta("你好"), STOP],
@@ -146,7 +175,7 @@ def test_cli_discards_incomplete_turn_and_keeps_previous_history(tmp_path, monke
 
 
 def test_cli_summarizes_each_turn_and_handles_usage_locally(tmp_path, monkeypatch, capsys):
-    (tmp_path / "note.txt").write_text("工具执行失败：这行只是文件内容", encoding="utf-8")
+    (tmp_path / "note.md").write_text("工具执行失败：这行只是文件内容", encoding="utf-8")
     inputs = iter(["读文件", "/usage", "继续", "/usage", "/exit"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(inputs))
     client = ScriptedClient(
@@ -159,7 +188,7 @@ def test_cli_summarizes_each_turn_and_handles_usage_locally(tmp_path, monkeypatc
 
     out = capsys.readouterr().out
     assert "offline-model" in out and "Agent · 只读" in out
-    assert out.index("Read(note.txt)") < out.index("执行成功") < out.index("● 已读")
+    assert out.index("Read(note.md)") < out.index("执行成功") < out.index("● 已读")
     assert "read_file 失败" not in out and "[步骤 " not in out
     assert out.count(" 步 · ") == 2
     assert "2 步 · 1 次工具调用 · 35 Tokens" in out

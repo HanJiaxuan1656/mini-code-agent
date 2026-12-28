@@ -14,12 +14,12 @@ def test_read_file_success(tmp_path: Path) -> None:
     """验证能够正确读取工作区内的 UTF-8 文本文件。"""
 
     # Arrange：准备测试数据
-    file_path = tmp_path / "hello.txt"
+    file_path = tmp_path / "hello.md"
     expected = "你好，Mini Coding Agent！"
     file_path.write_text(expected, encoding="utf-8")
 
     # Act：执行被测试的功能
-    result = read_file("hello.txt", workspace=tmp_path)
+    result = read_file("hello.md", workspace=tmp_path)
 
     # Assert：判断实际结果是否符合预期
     assert result == expected
@@ -27,9 +27,9 @@ def test_read_file_success(tmp_path: Path) -> None:
 def test_read_file_missing(tmp_path: Path) -> None:
     """验证读取不存在的文件时会转换为工具异常。"""
 
-    # 验证读取不存在的文件missing.txt，会报ToolExecutionError，提示消息有"目标文件不存在"
+    # 验证读取不存在的文件missing.md，会报ToolExecutionError，提示消息有"目标文件不存在"
     with pytest.raises(ToolExecutionError, match="目标文件不存在"):
-        read_file("missing.txt", workspace=tmp_path)
+        read_file("missing.md", workspace=tmp_path)
 
 
 def test_read_file_outside_workspace(tmp_path: Path) -> None:
@@ -61,10 +61,10 @@ def test_read_file_rejects_invalid_path(tmp_path: Path) -> None:
 def test_read_file_rejects_directory(tmp_path: Path) -> None:
     """验证目录不能作为普通文件读取。"""
 
-    (tmp_path / "a-directory").mkdir()
+    (tmp_path / "a-directory.md").mkdir()
 
     with pytest.raises(ToolInputError, match="不是普通文件"):
-        read_file("a-directory", workspace=tmp_path)
+        read_file("a-directory.md", workspace=tmp_path)
 
 
 def test_read_file_rejects_oversized_file(tmp_path: Path) -> None:
@@ -72,19 +72,19 @@ def test_read_file_rejects_oversized_file(tmp_path: Path) -> None:
 
     from mini_agent.tools.read_file import MAX_FILE_BYTES
 
-    (tmp_path / "large.bin").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+    (tmp_path / "large.md").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
 
     with pytest.raises(ToolExecutionError, match="文件过大"):
-        read_file("large.bin", workspace=tmp_path)
+        read_file("large.md", workspace=tmp_path)
 
 
 def test_read_file_rejects_invalid_utf8(tmp_path: Path) -> None:
     """验证非 UTF-8 文件会转换为工具执行异常。"""
 
-    (tmp_path / "invalid.txt").write_bytes(b"\xff\xfe\xfd")
+    (tmp_path / "invalid.md").write_bytes(b"\xff\xfe\xfd")
 
     with pytest.raises(ToolExecutionError, match="有效的 UTF-8"):
-        read_file("invalid.txt", workspace=tmp_path)
+        read_file("invalid.md", workspace=tmp_path)
 
 
 def test_read_file_rejects_invalid_workspace(tmp_path: Path) -> None:
@@ -94,8 +94,8 @@ def test_read_file_rejects_invalid_workspace(tmp_path: Path) -> None:
     workspace_file.write_text("不是目录", encoding="utf-8")
 
     with pytest.raises(ToolExecutionError, match="工作区不存在"):
-        read_file("hello.txt", workspace=tmp_path / "missing-workspace")
+        read_file("hello.md", workspace=tmp_path / "missing-workspace")
 
     with pytest.raises(ToolExecutionError, match="工作区不是目录"):
-        read_file("hello.txt", workspace=workspace_file)
+        read_file("hello.md", workspace=workspace_file)
 
