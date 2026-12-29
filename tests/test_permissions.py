@@ -1,5 +1,6 @@
 """S13 离线回归。所有读写都使用临时目录，不访问项目中的真实配置。"""
 
+import asyncio
 import os
 import sys
 from io import StringIO
@@ -58,7 +59,7 @@ def test_no_approval_without_interaction(tmp_path, monkeypatch):
         read_file("config.yaml", workspace=tmp_path)
     with pytest.raises(ToolPermissionError, match="敏感文件"):
         read_file(".env", workspace=tmp_path)
-    message = execute_tool_call(ASK_CALL, workspace=tmp_path)
+    message = asyncio.run(execute_tool_call(ASK_CALL, workspace=tmp_path))
     assert "未授权" in message["content"]
     reader.assert_not_called()
 
@@ -79,7 +80,7 @@ def test_terminal_approval(tmp_path, monkeypatch, interactive, answer, approved)
     prompt = Mock(side_effect=[answer])
     monkeypatch.setattr("builtins.input", prompt)
 
-    message = execute_tool_call(ASK_CALL, workspace=tmp_path, events=display)
+    message = asyncio.run(execute_tool_call(ASK_CALL, workspace=tmp_path, events=display))
     assert message["tool_call_id"] == ASK_CALL.id
     if interactive:
         prompt.assert_called_once()
@@ -146,7 +147,7 @@ def test_swapped_target_requires_new_approval(tmp_path, monkeypatch):
     execute = Mock()
     monkeypatch.setattr(ReadFileTool, "execute", execute)
     call = ToolCall("swap", "read_file", '{"path":"current/config.yaml"}')
-    message = execute_tool_call(call, workspace=tmp_path, events=events)
+    message = asyncio.run(execute_tool_call(call, workspace=tmp_path, events=events))
     assert "授权期间目标或权限发生变化" in message["content"]
     events.confirm_permission.assert_called_once()
     events.on_tool_started.assert_not_called()
@@ -166,9 +167,9 @@ def test_cached_read_rechecks_alias_and_policy(tmp_path):
 
     def read(name):
         call = ToolCall("read", "read_file", '{"path":"' + name + '/config.yaml"}')
-        return execute_tool_call(
+        return asyncio.run(execute_tool_call(
             call, workspace=tmp_path, events=events, permissions=permissions,
-        )["content"]
+        ))["content"]
 
     assert read("current") == read("current") == "first"
     assert "未授权" in read("first")
@@ -200,7 +201,7 @@ def test_grep_rechecks_directory_after_batch_approval(tmp_path, monkeypatch):
     reader = Mock()
     monkeypatch.setattr("mini_agent.tools.grep.iter_checked_lines", reader)
     call = ToolCall("batch", "grep", '{"pattern":"needle"}')
-    message = execute_tool_call(call, workspace=root, events=events)
+    message = asyncio.run(execute_tool_call(call, workspace=root, events=events))
     events.confirm_batch_read.assert_called_once()
     reader.assert_not_called()
     assert "跳过 1" in message["content"]

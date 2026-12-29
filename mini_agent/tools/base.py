@@ -1,10 +1,11 @@
 from abc import ABC, abstractmethod
-from mini_agent.tools.context import ToolContext
+from collections.abc import Awaitable
 from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict
 
 from mini_agent.permissions.schemas import PermissionRequest
+from mini_agent.tools.context import ToolContext
 
 
 class Tool(BaseModel, ABC):
@@ -42,7 +43,7 @@ class Tool(BaseModel, ABC):
         ...
 
     @abstractmethod
-    def execute(self, *, context: ToolContext) -> str:
+    def execute(self, *, context: ToolContext) -> str | Awaitable[str]:
         """执行已经获得初始授权的工具操作。
 
         context 由工具执行器创建，包含工作区根目录、

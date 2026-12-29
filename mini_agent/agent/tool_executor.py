@@ -1,10 +1,14 @@
+import os
+from inspect import isawaitable
 from pathlib import Path
 
 from openai.types.chat import ChatCompletionToolMessageParam
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.changes.manager import ChangeManager
+from mini_agent.execution.schemas import ExecutionPlan, Executor, build_test_plan
 from mini_agent.llm.schemas import ToolCall
-from mini_agent.tools.context import ToolContext
+from mini_agent.permissions.manager import PermissionManager
 from mini_agent.permissions.policy import evaluate_permission
 from mini_agent.permissions.schemas import (
     Action,
@@ -12,14 +16,14 @@ from mini_agent.permissions.schemas import (
     PermissionRequest,
     ReadScope,
 )
+from mini_agent.tools.context import ToolContext
 from mini_agent.tools.definitions import TOOL_REGISTRY
 from mini_agent.tools.exceptions import (
     ToolError,
     ToolPermissionError,
 )
 from mini_agent.tools.file_change import FileChangeTool
-from mini_agent.changes.manager import ChangeManager
-from mini_agent.permissions.manager import PermissionManager
+from mini_agent.tools.run_tests import RunTestsTool
 
 
 def _authorize(
@@ -104,13 +108,43 @@ def _prepare_write_target(
     return result.target
 
 
-def execute_tool_call(
+def _authorize_test_run(
+    request: PermissionRequest,
+    *,
+    workspace: Path,
+    events: AgentEvents,
+) -> ExecutionPlan:
+    result = evaluate_permission(request, workspace=workspace)
+    if result.decision != Decision.ASK or result.target is None:
+        raise ToolPermissionError(result.reason)
+
+    plan = build_test_plan(result.target)
+    try:
+        before = plan.cwd.stat()
+    except OSError as exc:
+        raise ToolPermissionError("无法核对测试工作区。") from exc
+
+    if events.confirm_execution(plan) is not True:
+        raise ToolPermissionError("未获本次执行授权，未运行测试。")
+
+    # 等待审批期间，路径可能被重定向，或同名目录被另一个目录替换。
+    checked = evaluate_permission(request, workspace=workspace)
+    try:
+        if checked != result or not os.path.samestat(before, plan.cwd.stat()):
+            raise ToolPermissionError("审批期间测试工作区或权限发生变化。")
+    except OSError as exc:
+        raise ToolPermissionError("无法复查测试工作区。") from exc
+    return plan
+
+
+async def execute_tool_call(
     call: ToolCall,
     *,
     workspace: Path,
     events: AgentEvents | None = None,
     changes: ChangeManager | None = None,
     permissions: PermissionManager | None = None,
+    executor: Executor | None = None,
 ) -> ChatCompletionToolMessageParam:
     """统一完成工具参数校验、权限检查、执行和结果回传。"""
 
@@ -134,8 +168,15 @@ def execute_tool_call(
         # 执行器不需要根据工具名称分别编写判断逻辑。
         request = tool.permission_request()
 
+        plan = None
+        if request.action == Action.EXECUTE:
+            if not isinstance(tool, RunTestsTool) or executor is None:
+                raise ToolPermissionError("未启用该执行工具。")
+            plan = _authorize_test_run(request, workspace=workspace, events=events)
+            target = plan.cwd
+
         # 写入操作先检查目标和读取权限，生成 Diff 后再确认写入。
-        if request.action == Action.WRITE:
+        elif request.action == Action.WRITE:
             if not isinstance(tool, FileChangeTool):
                 raise ToolPermissionError(
                     "写入工具必须经过文件修改审批流程。"
@@ -170,13 +211,13 @@ def execute_tool_call(
             events=events,
             changes=changes,
             permissions=permissions,
+            test_plan=plan,
+            executor=executor if plan is not None else None,
         )
 
-        # 第六步：将上下文交给具体工具。
-        # 每个工具根据自己的职责使用需要的信息。
-        content = tool.execute(
-            context=context,
-        )
+        # 现有文件工具同步返回，子进程工具在同一个事件循环中等待。
+        output = tool.execute(context=context)
+        content = await output if isawaitable(output) else output
 
     except ToolError as exc:
         # 参数错误、权限错误和工具执行错误都属于 ToolError。

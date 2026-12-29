@@ -17,7 +17,7 @@ class Action(StrEnum):
     # 修改或创建文件，后续 Write 和 Edit 工具使用。
     WRITE = "write"
 
-    # 执行本地命令，后续测试执行器使用。
+    # 当前仅允许申请在工作区根目录运行固定测试计划。
     EXECUTE = "execute"
 
 

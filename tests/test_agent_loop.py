@@ -50,6 +50,28 @@ def run_turn(client, workspace, *, max_steps=2):
     return messages
 
 
+@pytest.mark.parametrize("expected,code", [(3, 0), (4, 1)])
+def test_real_pytest_result_reaches_next_request(tmp_path, expected, code):
+    """模型调用和审批是预设的，pytest 在临时工作区实际执行。"""
+    (tmp_path / "test_math.py").write_text(
+        f"def test_add():\n    assert 1 + 2 == {expected}\n", encoding="utf-8",
+    )
+    batch = StreamFinished("tool_calls", tool_calls=(
+        ToolCall("test", "run_tests", "{}"),
+        ToolCall("read", "read_file", '{"path":"test_math.py"}'),
+    ))
+    client = ScriptedClient([batch], [TextDelta("已收到"), STOP])
+    events = Mock(spec=AgentEvents)
+    events.confirm_execution.return_value = True
+    messages = [{"role": "user", "content": "跑测试"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events))
+    test, read = client.requests[1][0][-2:]
+    assert test["tool_call_id"] == "test" and read["tool_call_id"] == "read"
+    assert f"退出码 {code}" in test["content"] and "工具执行失败" not in test["content"]
+    assert ("1 passed" if code == 0 else "FAILED test_math.py::test_add") in test["content"]
+    events.confirm_execution.assert_called_once()
+
+
 def test_last_step_can_answer_with_file_content(tmp_path):
     (tmp_path / "note.md").write_text("蓝色", encoding="utf-8")
     client = ScriptedClient([READ_NOTE], [TextDelta("蓝"), TextDelta("色"), STOP])
@@ -160,7 +182,7 @@ def test_denied_read_does_not_interrupt_batch(tmp_path):
 def test_last_step_stops_before_executing_another_tool(tmp_path, monkeypatch):
     executed = []
 
-    def record_call(call, *, workspace, events=None, changes=None, permissions=None):
+    async def record_call(call, *, workspace, events=None, changes=None, permissions=None, executor=None):
         executed.append(call.id)
         return {"role": "tool", "tool_call_id": call.id, "content": "已读"}
 

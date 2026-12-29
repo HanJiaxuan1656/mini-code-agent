@@ -61,7 +61,7 @@ def test_read_file_round_trip(monkeypatch, tmp_path):
         client = offline_client(monkeypatch, respond)
         try:
             result = await client.chat([user], tools=TOOL_DEFINITIONS)
-            tool = execute_tool_call(result.tool_calls[0], workspace=tmp_path)
+            tool = await execute_tool_call(result.tool_calls[0], workspace=tmp_path)
             answer = await client.chat([user, build_assistant_message(result), tool])
             assert answer.content == "已读"
             assert answer.tool_calls == ()
@@ -160,7 +160,7 @@ def test_non_streaming_rejects_ambiguous_calls(call_id, name, reason):
 
 def test_model_cannot_override_workspace(tmp_path):
     call = ToolCall("bad", "read_file", '{"path":"x","workspace":".."}')
-    message = execute_tool_call(call, workspace=tmp_path)
+    message = asyncio.run(execute_tool_call(call, workspace=tmp_path))
     assert message["tool_call_id"] == "bad"
     assert "未声明的额外参数" in message["content"]
     assert ".." not in message["content"]

@@ -15,6 +15,8 @@ from mini_agent.llm.schemas import (
 from mini_agent.agent.events import AgentEvents
 from mini_agent.tools.definitions import TOOL_DEFINITIONS
 from mini_agent.changes.manager import ChangeManager
+from mini_agent.execution.local import LocalExecutor
+from mini_agent.execution.schemas import Executor
 from mini_agent.permissions.manager import PermissionManager
 
 
@@ -72,6 +74,7 @@ async def run_agent(
     events: AgentEvents | None = None,
     changes: ChangeManager | None = None,
     permissions: PermissionManager | None = None,
+    executor: Executor | None = None,
     max_steps: int = 200,
 ) -> None:
     """执行一轮任务，在临时 messages 中保存完整消息。"""
@@ -87,6 +90,8 @@ async def run_agent(
 
     # 每次用户提问开启新任务，同轮的所有模型步骤共享读取授权。
     permissions.begin_task()
+    if workspace is not None and executor is None:
+        executor = LocalExecutor()
 
     for step in range(1, max_steps + 1):
         # 等待网络响应之前，先通知 CLI。
@@ -121,12 +126,13 @@ async def run_agent(
 
         for call in result.tool_calls:
             # 执行器负责执行工具并报告工具事件。
-            tool_message = execute_tool_call(
+            tool_message = await execute_tool_call(
                 call,
                 workspace=workspace,
                 events=events,
                 changes=changes,
                 permissions=permissions,
+                executor=executor,
             )
 
             messages.append(tool_message)

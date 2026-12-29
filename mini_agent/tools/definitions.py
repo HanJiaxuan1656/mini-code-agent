@@ -8,6 +8,7 @@ from mini_agent.tools.grep import GrepTool
 from mini_agent.tools.list_directory import ListDirectoryTool
 from mini_agent.tools.read_file import ReadFileTool
 from mini_agent.tools.registry import ToolRegistry
+from mini_agent.tools.run_tests import RunTestsTool
 from mini_agent.tools.write_file import WriteFileTool
 
 
@@ -19,6 +20,7 @@ TOOL_REGISTRY: Final = ToolRegistry(
     GrepTool,
     WriteFileTool,
     EditFileTool,
+    RunTestsTool,
 )
 
 

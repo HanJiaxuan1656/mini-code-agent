@@ -1,4 +1,5 @@
 """S14 从工具执行器入口验证真实临时文件与授权流程，不请求模型。"""
+import asyncio
 import json
 import sys
 from io import StringIO
@@ -18,7 +19,7 @@ from mini_agent.tools.read_file import MAX_READ_CHARS
 
 def invoke(root, name, events=None, **args):
     call = ToolCall("search", name, json.dumps(args))
-    result = execute_tool_call(call, workspace=root, events=events)
+    result = asyncio.run(execute_tool_call(call, workspace=root, events=events))
     assert result["role"] == "tool" and result["tool_call_id"] == call.id
     return result["content"]
 

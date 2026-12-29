@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import Mock
 
 import pytest
@@ -38,7 +39,7 @@ def test_dispatch_second_tool_from_same_registry(monkeypatch, tmp_path):
 
     events = Mock(spec=AgentEvents)
     call = ToolCall("c2", "file_name", '{"source":"docs/说明.md"}')
-    message = execute_tool_call(call, workspace=tmp_path, events=events)
+    message = asyncio.run(execute_tool_call(call, workspace=tmp_path, events=events))
     assert message == {"role": "tool", "tool_call_id": "c2", "content": "说明.md"}
     events.confirm_permission.assert_not_called()
     events.on_tool_started.assert_called_once_with("file_name", "")
@@ -61,7 +62,7 @@ def test_invalid_call_returns_error_before_execution(name, arguments, reason, tm
     monkeypatch.setattr(ReadFileTool, "execute", execute)
     events = Mock(spec=AgentEvents)
     call = ToolCall("bad", name, arguments)
-    message = execute_tool_call(call, workspace=tmp_path, events=events)
+    message = asyncio.run(execute_tool_call(call, workspace=tmp_path, events=events))
 
     execute.assert_not_called()
     events.on_tool_started.assert_not_called()

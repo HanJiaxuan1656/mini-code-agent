@@ -10,13 +10,14 @@ from rich.table import Table
 from rich.text import Text
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.changes.manager import FileChange
+from mini_agent.execution.schemas import ExecutionPlan, ExecutionResult, pytest_summary
 from mini_agent.llm.usage import SessionUsage
 from mini_agent.permissions.schemas import (
     PermissionRequest,
     PermissionResult,
     ReadScope,
 )
-from mini_agent.changes.manager import FileChange
 
 # 新文件按正文大小判断，已有文件按本次 Diff 大小判断。
 MAX_PREVIEW_LINES = 30
@@ -82,7 +83,7 @@ def print_welcome(
 
     info.add_row("  模型", Text(model))
 
-    mode = "Agent · 写入需确认" if workspace else "普通对话"
+    mode = "Agent · 写入需确认 · 本地测试逐次审批" if workspace else "普通对话"
 
     info.add_row("  模式", mode)
 
@@ -595,6 +596,40 @@ class TurnDisplay(AgentEvents):
 
         return self._ask_read_scope()
 
+    def confirm_execution(self, plan: ExecutionPlan) -> bool:
+        """执行授权独立于读写授权，不提供长期放行选项。"""
+        self._stop_waiting()
+        if not sys.stdin.isatty() or not self.console.is_terminal:
+            return False
+
+        self.console.print()
+        self.console.print("  ⚠ 在本机运行 pytest", style="bold yellow")
+        command = " ".join(plan.argv[1:])
+        self.console.print(Text(f"  工作目录：{str(plan.cwd)!r}"), soft_wrap=True)
+        self.console.print(Text(f"  命令：{plan.argv[0]!r} {command}"), soft_wrap=True)
+        self.console.print(f"  超时：{plan.timeout:g} 秒")
+        self.console.print(
+            "  仅在可信项目中运行。测试没有沙箱隔离，可以访问工作区外的文件。\n"
+            "  测试输出将发送给模型服务。/undo 无法撤销测试造成的更改。",
+            style="yellow",
+        )
+        self.console.print(
+            "  允许本次执行？[y/N] ", style="bold yellow", markup=False, end="",
+        )
+        try:
+            return input("").strip().lower() in {"y", "yes"}
+        except EOFError:
+            self.console.print()
+            return False
+
+    def on_execution_finished(self, result: ExecutionResult) -> None:
+        summary = pytest_summary(result)
+        if result.stdout_truncated or result.stderr_truncated:
+            summary += " · 输出已截断"
+        self.console.print(
+            f"  └─ {summary}", style="green" if result.succeeded else "yellow",
+        )
+
     def on_tool_started(
             self,
             name: str,
@@ -632,7 +667,7 @@ class TurnDisplay(AgentEvents):
                 style="red",
                 markup=False,
             )
-        else:
+        elif name != "run_tests":
             self.console.print(
                 "  └─ 执行成功",
                 style="green",

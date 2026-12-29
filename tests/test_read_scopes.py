@@ -1,4 +1,5 @@
 """S16.5 使用临时文件和模拟终端，验证读取授权复用与折叠预览。"""
+import asyncio
 import json
 import sys
 from io import StringIO
@@ -29,9 +30,9 @@ def terminal(tmp_path, monkeypatch):
 
     def invoke(tool, **args):
         call = ToolCall("op", tool, json.dumps(args))
-        return execute_tool_call(
+        return asyncio.run(execute_tool_call(
             call, workspace=tmp_path, events=display, permissions=permissions, changes=changes,
-        )["content"]
+        ))["content"]
 
     return invoke, prompt, output, changes
 

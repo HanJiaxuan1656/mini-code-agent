@@ -3,7 +3,9 @@ from pathlib import Path
 
 from mini_agent.agent.events import AgentEvents
 from mini_agent.changes.manager import ChangeManager
+from mini_agent.execution.schemas import ExecutionPlan, Executor
 from mini_agent.permissions.manager import PermissionManager
+
 
 @dataclass(frozen=True)
 class ToolContext:
@@ -43,3 +45,7 @@ class ToolContext:
 
     # Grep 在遍历过程中与单文件读取共享授权。
     permissions: PermissionManager | None = None
+
+    # 只有经用户确认的测试调用才会收到计划和执行器。
+    test_plan: ExecutionPlan | None = None
+    executor: Executor | None = None

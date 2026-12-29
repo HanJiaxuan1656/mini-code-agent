@@ -1,11 +1,13 @@
 from pathlib import Path
 
+from mini_agent.changes.manager import FileChange
+from mini_agent.execution.schemas import ExecutionPlan, ExecutionResult
 from mini_agent.permissions.schemas import (
     PermissionRequest,
     PermissionResult,
     ReadScope,
 )
-from mini_agent.changes.manager import FileChange
+
 
 class AgentEvents:
     """Agent 提供的通知接口。调用方按需重写方法。"""
@@ -17,6 +19,13 @@ class AgentEvents:
         pass
 
     def on_step_finished(self, finish_reason: str) -> None:
+        pass
+
+    def confirm_execution(self, plan: ExecutionPlan) -> bool:
+        """只批准展示的这一次执行，无交互时默认拒绝。"""
+        return False
+
+    def on_execution_finished(self, result: ExecutionResult) -> None:
         pass
 
     def confirm_permission(

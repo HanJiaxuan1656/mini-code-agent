@@ -71,8 +71,10 @@ def evaluate_permission(
 ) -> PermissionResult:
     """根据工具请求和工作区做出权限决策。"""
 
-    # 文件写入需要经过 Diff 审批，命令执行暂未开放。
-    if request.action not in (Action.LIST, Action.READ, Action.WRITE):
+    if request.action == Action.EXECUTE:
+        if request.path != ".":
+            return PermissionResult(Decision.DENY, "测试只能在工作区根目录执行。")
+    elif request.action not in (Action.LIST, Action.READ, Action.WRITE):
         return PermissionResult(
             decision=Decision.DENY,
             reason="当前不允许执行此类操作。",
@@ -101,6 +103,9 @@ def evaluate_permission(
             decision=Decision.DENY,
             reason=str(exc),
         )
+
+    if request.action == Action.EXECUTE:
+        return PermissionResult(Decision.ASK, "每次本地测试都需要单独审批。", root)
 
     # 将实际目标转换为相对于工作区的路径。
     # 例如 D:/project/src/main.py 转换为 src/main.py。

@@ -1,4 +1,5 @@
 """S16 在临时工作区验证写入工具与 Diff 审批，不访问模型服务。"""
+import asyncio
 import json
 import sys
 from io import StringIO
@@ -19,9 +20,9 @@ from mini_agent.tools.definitions import TOOL_DEFINITIONS
 
 def invoke(root, events=None, *, name="write_file", path="main.py", **args):
     call = ToolCall("change", name, json.dumps({"path": path, **args}))
-    result = execute_tool_call(
+    result = asyncio.run(execute_tool_call(
         call, workspace=root, changes=ChangeManager(root), events=events,
-    )
+    ))
     assert result["role"] == "tool" and result["tool_call_id"] == call.id
     return result["content"]
 
