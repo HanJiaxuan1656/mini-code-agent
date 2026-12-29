@@ -42,12 +42,13 @@ class ChangeManager:
         request_path: str,
         target: Path,
         build_content: Callable[[FileSnapshot], bytes],
+        expected_exists: bool | None = None,
     ) -> FileChange:
         """根据已授权的目标文件准备修改，不写入磁盘。"""
 
         self._check_target(request_path, target)
 
-        before = capture_snapshot(target)
+        before = capture_snapshot(target, expected_exists=expected_exists)
         new_content = build_content(before)
 
         if len(new_content) > MAX_SNAPSHOT_BYTES:

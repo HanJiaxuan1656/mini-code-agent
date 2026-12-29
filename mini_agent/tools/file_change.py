@@ -43,7 +43,7 @@ class FileChangeTool(Tool):
     def execute(self, *, context: ToolContext) -> str:
         """准备修改、请求 Diff 确认并应用修改。"""
 
-        if context.target is None:
+        if context.target is None or context.write_target_existed is None:
             raise ToolPermissionError(
                 "缺少已检查的文件目标。"
             )
@@ -72,6 +72,7 @@ class FileChangeTool(Tool):
             request_path=self.path,
             target=context.target,
             build_content=self.build_content,
+            expected_exists=context.write_target_existed,
         )
 
         # 用户确认的是本次生成的具体差异。

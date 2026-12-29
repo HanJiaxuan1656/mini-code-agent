@@ -173,8 +173,9 @@ def evaluate_permission(
 
     # 没有命中明确的拒绝或允许规则。
     # 此时需要询问用户，不能由模型自行决定是否继续。
-    return PermissionResult(
-        decision=Decision.ASK,
-        reason="该文件未命中自动允许规则。读取工具返回的正文将发送给模型服务，写入预览在本地生成。",
-        target=target,
+    reason = (
+        "需要读取已有文件，在本地生成快照和差异预览。写入需另行确认。"
+        if request.for_write_preview
+        else "该文件未命中自动允许规则。读取工具返回的正文将发送给模型服务。"
     )
+    return PermissionResult(Decision.ASK, reason, target)

@@ -57,6 +57,9 @@ class PermissionRequest:
     # 非文件类操作可能没有路径，所以允许为 None。
     path: str | None = None
 
+    # 仅说明读取用途，不改变权限规则和授权范围。
+    for_write_preview: bool = False
+
 
 @dataclass(frozen=True)
 class PermissionResult:

@@ -20,7 +20,11 @@ class FileSnapshot:
     content: bytes
 
 
-def capture_snapshot(path: Path) -> FileSnapshot:
+def capture_snapshot(
+    path: Path,
+    *,
+    expected_exists: bool | None = None,
+) -> FileSnapshot:
     """获取已经过权限检查的目标文件快照。"""
 
     try:
@@ -28,11 +32,19 @@ def capture_snapshot(path: Path) -> FileSnapshot:
         try:
             file_stat = path.lstat()
         except FileNotFoundError:
+            if expected_exists is True:
+                raise ToolExecutionError(
+                    "文件状态已发生变化，原文件已不存在，请重新操作。"
+                ) from None
             return FileSnapshot(
                 path=path,
                 existed=False,
                 content=b"",
             )
+
+        # 新建流程没有获得读取授权，遇到后来出现的文件必须在打开前停止。
+        if expected_exists is False:
+            raise ToolExecutionError("文件状态已发生变化，同名文件已出现，请重新操作。")
 
         if not S_ISREG(file_stat.st_mode):
             raise ToolExecutionError(
@@ -73,7 +85,7 @@ def capture_snapshot(path: Path) -> FileSnapshot:
 def check_unchanged(snapshot: FileSnapshot) -> None:
     """检查磁盘上的文件是否仍然与快照一致。"""
 
-    current = capture_snapshot(snapshot.path)
+    current = capture_snapshot(snapshot.path, expected_exists=snapshot.existed)
 
     if current != snapshot:
         raise ToolExecutionError(

@@ -70,8 +70,8 @@ def _prepare_write_target(
     workspace: Path,
     events: AgentEvents,
     permissions: PermissionManager,
-) -> Path:
-    """检查写入目标，并取得准备修改方案需要的读取权限。"""
+) -> tuple[Path, bool]:
+    """返回已检查的写入目标及其存在状态，仅为已有文件申请读取权限。"""
 
     result = evaluate_permission(
         request,
@@ -87,10 +87,18 @@ def _prepare_write_target(
             "无法确认写入目标或权限。"
         )
 
-    # 准备文件快照前，仍然需要满足读取权限。
+    # 只有明确不存在才走新建流程，访问失败不能当作文件不存在。
+    try:
+        result.target.lstat()
+    except FileNotFoundError:
+        return result.target, False
+    except OSError as exc:
+        raise ToolPermissionError("无法确认写入目标的状态。") from exc
+
     read_request = PermissionRequest(
         action=Action.READ,
         path=request.path,
+        for_write_preview=True,
     )
 
     read_target = _authorize(
@@ -105,7 +113,7 @@ def _prepare_write_target(
             "读取目标与写入目标不一致。"
         )
 
-    return result.target
+    return result.target, True
 
 
 def _authorize_test_run(
@@ -169,6 +177,7 @@ async def execute_tool_call(
         request = tool.permission_request()
 
         plan = None
+        write_target_existed = None
         if request.action == Action.EXECUTE:
             if not isinstance(tool, RunTestsTool) or executor is None:
                 raise ToolPermissionError("未启用该执行工具。")
@@ -182,7 +191,7 @@ async def execute_tool_call(
                     "写入工具必须经过文件修改审批流程。"
                 )
 
-            target = _prepare_write_target(
+            target, write_target_existed = _prepare_write_target(
                 request,
                 workspace=workspace,
                 events=events,
@@ -213,6 +222,7 @@ async def execute_tool_call(
             permissions=permissions,
             test_plan=plan,
             executor=executor if plan is not None else None,
+            write_target_existed=write_target_existed,
         )
 
         # 现有文件工具同步返回，子进程工具在同一个事件循环中等待。

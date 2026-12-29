@@ -174,8 +174,15 @@ def run_cli(
             error_style = "yellow"
 
         except MaxStepsExceededError as exc:
-            error = f"步数限制：{exc}"
+            error = str(exc)
             error_style = "yellow"
+
+            # 此时只包含已配对的工具消息，用本地中止说明结束本轮。
+            messages.append({
+                "role": "assistant",
+                "content": "已达到最大步数限制，本轮任务中止，任务尚未完成。",
+            })
+            history = messages
 
         except IncompleteResponseError as exc:
             error = f"回答未完成：{exc}"
@@ -184,7 +191,6 @@ def run_cli(
             error = f"模型错误：{exc}"
 
         else:
-            # 只有完整完成的任务才能更新正式历史
             history = messages
 
         finally:

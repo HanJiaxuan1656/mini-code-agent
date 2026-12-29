@@ -75,7 +75,7 @@ async def run_agent(
     changes: ChangeManager | None = None,
     permissions: PermissionManager | None = None,
     executor: Executor | None = None,
-    max_steps: int = 200,
+    max_steps: int = 10,
 ) -> None:
     """执行一轮任务，在临时 messages 中保存完整消息。"""
 
@@ -118,9 +118,8 @@ async def run_agent(
             )
 
         if step == max_steps:
-            raise MaxStepsExceededError(
-                f"已达到最大步数 {max_steps}，任务尚未完成。"
-            )
+            # 在记录末步请求之前停止，确保历史中的工具调用都有对应结果。
+            raise MaxStepsExceededError(f"已达到最大步数 {max_steps}，本轮已停止。")
 
         messages.append(build_assistant_message(result))
 

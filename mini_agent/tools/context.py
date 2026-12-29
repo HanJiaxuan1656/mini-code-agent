@@ -49,3 +49,6 @@ class ToolContext:
     # 只有经用户确认的测试调用才会收到计划和执行器。
     test_plan: ExecutionPlan | None = None
     executor: Executor | None = None
+
+    # 写入检查时的文件存在状态。None 表示未进行写入检查。
+    write_target_existed: bool | None = None

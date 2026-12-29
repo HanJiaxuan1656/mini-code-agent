@@ -1,11 +1,14 @@
 import asyncio
+import json
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.changes.manager import ChangeManager
 from mini_agent.permissions.schemas import ReadScope
 from mini_agent.agent.loop import MaxStepsExceededError, run_agent
 from mini_agent.cli.app import run_cli
@@ -70,6 +73,88 @@ def test_real_pytest_result_reaches_next_request(tmp_path, expected, code):
     assert f"退出码 {code}" in test["content"] and "工具执行失败" not in test["content"]
     assert ("1 passed" if code == 0 else "FAILED test_math.py::test_add") in test["content"]
     events.confirm_execution.assert_called_once()
+
+
+def repair_step(call_id, name, **arguments):
+    call = ToolCall(call_id, name, json.dumps(arguments))
+    return [StreamFinished("tool_calls", tool_calls=(call,))]
+
+
+def test_repair_after_incomplete_fix(tmp_path):
+    """预设两次修复，实际执行三次 pytest，核对每次决策前能看到的证据。"""
+    source = tmp_path / "shipping.py"
+    source.write_bytes(b"def fee(amount):\n    return 0 if amount > 100 else 10\n")
+    tests = tmp_path / "test_shipping.py"
+    original_tests = (
+        b"from shipping import fee\n\n"
+        b"def test_below():\n    assert fee(99) == 8\n\n"
+        b"def test_at_threshold():\n    assert fee(100) == 0\n\n"
+        b"def test_above():\n    assert fee(101) == 0\n"
+    )
+    tests.write_bytes(original_tests)
+    client = ScriptedClient(
+        repair_step("baseline", "run_tests"),
+        repair_step("threshold", "edit_file", path=source.name,
+                    old_string="> 100", new_string=">= 100"),
+        repair_step("recheck", "run_tests"),
+        repair_step("rate", "edit_file", path=source.name,
+                    old_string="else 10", new_string="else 8"),
+        repair_step("verify", "run_tests"),
+        [TextDelta("完成"), STOP],
+    )
+    events = Mock(spec=AgentEvents)
+    events.confirm_execution.return_value = True
+    events.confirm_file_change.return_value = True
+    changes = ChangeManager(tmp_path)
+    messages = [{"role": "user", "content": "修复运费并验证，保留测试。"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events,
+                          changes=changes, max_steps=6))
+
+    feedback = [request[-1] for request, _ in client.requests[1:]]
+    assert [m["tool_call_id"] for m in feedback] == [
+        "baseline", "threshold", "recheck", "rate", "verify",
+    ]
+    assert "2 failed" in feedback[0]["content"]
+    assert "FAILED test_shipping.py::test_at_threshold" in feedback[0]["content"]
+    assert "1 failed" in feedback[2]["content"]
+    assert "FAILED test_shipping.py::test_below" in feedback[2]["content"]
+    assert "FAILED test_shipping.py::test_at_threshold" not in feedback[2]["content"]
+    assert "3 passed" in feedback[4]["content"]
+    assert events.confirm_execution.call_count == 3
+    assert events.confirm_file_change.call_count == 2
+    assert tests.read_bytes() == original_tests
+    assert source.read_bytes().endswith(b"amount >= 100 else 8\n")
+
+    # 单步撤销只回退最后一处修改，保留第一次修复。
+    changes.undo()
+    assert source.read_bytes().endswith(b"amount >= 100 else 10\n")
+
+
+@pytest.mark.parametrize("approve_edit", [False, True])
+def test_repair_denial_reaches_next_request(tmp_path, approve_edit):
+    """拒绝写入时保留原文件，拒绝复测时保留已经批准的修改。"""
+    source = tmp_path / "shipping.py"
+    source.write_bytes(b"def free(amount):\n    return amount > 100\n")
+    steps = [repair_step("edit", "edit_file", path=source.name,
+                         old_string="> 100", new_string=">= 100")]
+    if approve_edit:
+        steps.append(repair_step("verify", "run_tests"))
+    client = ScriptedClient(*steps, [TextDelta("停止"), STOP])
+    events = Mock(spec=AgentEvents)
+    events.confirm_file_change.return_value = approve_edit
+    events.confirm_execution.return_value = False
+    messages = [{"role": "user", "content": "修复运费并验证"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events,
+                          changes=ChangeManager(tmp_path)))
+
+    denial = client.requests[-1][0][-1]
+    assert denial["role"] == "tool"
+    assert denial["tool_call_id"] == ("verify" if approve_edit else "edit")
+    assert ("未运行测试" if approve_edit else "未授权") in denial["content"]
+    assert events.confirm_execution.call_count == int(approve_edit)
+    events.on_execution_finished.assert_not_called()
+    expected = b">=" if approve_edit else b">"
+    assert source.read_bytes() == b"def free(amount):\n    return amount " + expected + b" 100\n"
 
 
 def test_last_step_can_answer_with_file_content(tmp_path):
@@ -192,6 +277,56 @@ def test_last_step_stops_before_executing_another_tool(tmp_path, monkeypatch):
         run_turn(client, tmp_path)
     assert len(client.requests) == 2
     assert executed == ["call_1"]
+
+
+@pytest.mark.parametrize("max_steps", [1, 2])
+def test_cli_keeps_paired_history_on_step_limit(tmp_path, monkeypatch, max_steps):
+    """首步即超限或写入后超限，下一轮都能看到原任务和中止原因。"""
+    path = tmp_path / "main.py"
+    path.write_bytes(b"old")
+    completed = StreamFinished("tool_calls", tool_calls=(
+        ToolCall("read", "read_file", '{"path":"main.py"}'),
+        ToolCall("write", "write_file", '{"path":"main.py","content":"new"}'),
+    ))
+    blocked = StreamFinished("tool_calls", tool_calls=(
+        ToolCall("verify", "run_tests", "{}"),
+        ToolCall("other", "read_file", '{"path":"main.py"}'),
+    ))
+    steps = [[TextDelta("你好"), STOP]]
+    if max_steps == 2:
+        steps.append([completed])
+    client = ScriptedClient(
+        *steps, [TextDelta("准备验证"), blocked], [TextDelta("收到"), STOP],
+    )
+    inputs = iter(["第一轮", "修改并验证", "继续", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(inputs))
+    monkeypatch.setattr("mini_agent.cli.app.run_agent", partial(run_agent, max_steps=max_steps))
+    monkeypatch.setattr(TurnDisplay, "confirm_file_change", lambda self, change: True)
+    confirm_test = Mock(return_value=False)
+    monkeypatch.setattr(TurnDisplay, "confirm_execution", confirm_test)
+    with asyncio.Runner() as runner:
+        assert run_cli(runner, client, workspace=tmp_path) == 0
+
+    confirm_test.assert_not_called()
+    assert len(client.requests) == max_steps + 2
+    before_limit = client.requests[-2][0]
+    resumed = client.requests[-1][0]
+    # 保留完整前缀，末步被拦截的工具请求和流式文本都不能进入历史。
+    assert resumed[:-2] == before_limit
+    assert resumed[-1] == {"role": "user", "content": "继续"}
+    notice = resumed[-2]
+    assert notice["role"] == "assistant" and "tool_calls" not in notice
+    assert notice["content"] == "已达到最大步数限制，本轮任务中止，任务尚未完成。"
+    assert "准备验证" not in notice["content"]
+    assert [m["content"] for m in before_limit[:3]] == ["第一轮", "你好", "修改并验证"]
+    if max_steps == 2:
+        batch, read, write = before_limit[3:]
+        assert [c["id"] for c in batch["tool_calls"]] == ["read", "write"]
+        assert read["tool_call_id"] == "read" and read["content"] == "old"
+        assert write["tool_call_id"] == "write" and "已成功修改" in write["content"]
+        assert path.read_bytes() == b"new"
+    else:
+        assert path.read_bytes() == b"old"
 
 
 def test_without_workspace_rejects_unexpected_tool_call():
