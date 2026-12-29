@@ -170,6 +170,6 @@ def evaluate_permission(
     # 此时需要询问用户，不能由模型自行决定是否继续。
     return PermissionResult(
         decision=Decision.ASK,
-        reason="该文件未命中自动允许规则，读取后内容将发送给模型服务。",
+        reason="该文件未命中自动允许规则。读取工具返回的正文将发送给模型服务，写入预览在本地生成。",
         target=target,
     )

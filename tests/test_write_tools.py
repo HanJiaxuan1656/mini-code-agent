@@ -8,6 +8,7 @@ import pytest
 from rich.console import Console
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.permissions.schemas import ReadScope
 from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.changes.manager import ChangeManager
 from mini_agent.cli.display import TurnDisplay
@@ -54,7 +55,7 @@ def test_read_and_diff_approvals_are_independent(tmp_path, read, write):
     path = tmp_path / "config.yaml"
     path.write_bytes(b"old")
     events = Mock(spec=AgentEvents)
-    events.confirm_permission.return_value = read
+    events.confirm_permission.return_value = ReadScope.ONCE if read else None
     events.confirm_file_change.return_value = write
     result = invoke(tmp_path, events, path=path.name, content="new")
     events.confirm_permission.assert_called_once()

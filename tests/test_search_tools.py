@@ -84,7 +84,7 @@ def test_grep_batch_approval(tmp_path, monkeypatch, interactive, answer, allowed
     for name in ("main.py", "a.txt", "b.yaml", ".env"):
         (tmp_path / name).write_text("needle", encoding="utf-8")
     output = StringIO()
-    events = TurnDisplay(Console(file=output, width=200), SessionUsage(), verbose=False)
+    events = TurnDisplay(Console(file=output, width=200, force_terminal=True, color_system=None), SessionUsage(), verbose=False)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
     prompt = Mock(return_value=answer)
     monkeypatch.setattr("builtins.input", prompt)

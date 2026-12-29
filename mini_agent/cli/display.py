@@ -14,8 +14,16 @@ from mini_agent.llm.usage import SessionUsage
 from mini_agent.permissions.schemas import (
     PermissionRequest,
     PermissionResult,
+    ReadScope,
 )
 from mini_agent.changes.manager import FileChange
+
+# 新文件按正文大小判断，已有文件按本次 Diff 大小判断。
+MAX_PREVIEW_LINES = 30
+MAX_PREVIEW_BYTES = 4096
+
+PREVIEW_EDGE_LINES = 5
+PREVIEW_LINES_PER_SIGN = 3
 
 
 def _brief(value: str, limit: int = 100) -> str:
@@ -274,74 +282,213 @@ class TurnDisplay(AgentEvents):
             markup=False,
         )
 
-    def confirm_permission(
+    def _confirm_new_file_preview(
         self,
-        request: PermissionRequest,
-        result: PermissionResult,
-    ) -> bool:
-        """在终端中询问用户是否允许本次操作。"""
+        change: FileChange,
+    ) -> bool | None:
+        """展示大型新建文件的折叠预览。
 
-        # 确保等待动画已经结束，避免影响用户输入。
-        self._stop_waiting()
+        True 表示同意创建，False 表示拒绝，
+        None 表示继续展示完整 Diff。
+        """
 
-        # 没有交互式终端时，不从重定向输入中读取授权指令。
-        # 例如管道或后台任务不能自动批准敏感操作。
-        if not sys.stdin.isatty():
-            return False
+        content = change.after.content
+        lines = content.decode("utf-8").splitlines()
+
+        if (
+            len(lines) <= MAX_PREVIEW_LINES
+            and len(content) <= MAX_PREVIEW_BYTES
+        ):
+            return None
 
         self.console.print()
-
         self.console.print(
-            "  ⚠ 需要用户授权",
-            style="bold yellow",
+            f"  文件大小：{len(content) / 1024:.1f} KiB"
+        )
+        self.console.print(
+            f"  文件行数：{len(lines)} 行"
+        )
+
+        self.console.print()
+        self.console.print(
+            "  内容预览（已折叠）",
+            style="bold cyan",
+        )
+
+        edge = PREVIEW_EDGE_LINES
+
+        # 文件行数较少但单行很长时，只截断每行的展示内容。
+        if len(lines) <= edge * 2:
+            preview = lines
+        else:
+            preview = lines[:edge] + lines[-edge:]
+
+        for index, line in enumerate(preview):
+            if index == edge and len(lines) > edge * 2:
+                hidden = len(lines) - edge * 2
+
+                self.console.print(
+                    f"  ··· 已折叠 {hidden} 行 ···",
+                    style="dim",
+                )
+
+            self.console.print(
+                Text(f"+ {_brief(line, limit=120)}", style="green"),
+            )
+
+        return self._ask_folded_change("创建完整文件")
+
+    def _confirm_diff_preview(self, diff: str) -> bool | None:
+        """大范围修改只节选首尾区块，统计仍覆盖完整差异。"""
+        if (
+            diff.count("\n") <= MAX_PREVIEW_LINES
+            and len(diff.encode("utf-8")) <= MAX_PREVIEW_BYTES
+        ):
+            return None
+
+        # 跳过两行文件头。正文中也可能出现以 +++ 或 --- 开头的变更行。
+        lines = diff.removesuffix("\n").split("\n")
+        added = removed = 0
+        hunks = []
+        for index in range(2, len(lines)):
+            line = lines[index]
+            if line.startswith("@@ "):
+                hunks.append(index)
+            elif line.startswith("+"):
+                added += 1
+            elif line.startswith("-"):
+                removed += 1
+
+        if not hunks:
+            return None
+
+        self.console.print()
+        self.console.print(Text.assemble(
+            (f"  +{added} 行", "green"),
+            (f"   -{removed} 行", "red"),
+            (f"   {len(hunks)} 个修改区块", "bold"),
+        ))
+        self.console.print("  修改预览（已折叠，仅节选变更行）", style="bold cyan")
+
+        sections = (0, len(hunks) - 1) if len(hunks) > 1 else (0,)
+        for section in sections:
+            if section and len(hunks) > 2:
+                self.console.print(f"  ··· 省略中间 {len(hunks) - 2} 个区块 ···", style="dim")
+            start = hunks[section]
+            end = hunks[section + 1] if section + 1 < len(hunks) else len(lines)
+            self.console.print(Text(_brief(lines[start]), style="cyan"))
+
+            # 分开限制增删行数，避免整段替换时预览里只有删除行。
+            remaining = {"+": PREVIEW_LINES_PER_SIGN, "-": PREVIEW_LINES_PER_SIGN}
+            for index in range(start + 1, end):
+                line = lines[index]
+                sign = line[:1]
+                if remaining.get(sign, 0) > 0:
+                    self._print_diff_line(line, folded=True)
+                    remaining[sign] -= 1
+
+        return self._ask_folded_change("应用全部修改")
+
+    def _ask_folded_change(self, action: str) -> bool | None:
+        """只有显式选择 v 才展开，并重新询问是否写入。"""
+        self.console.print()
+        self.console.print(
+            f"  当前仅展示部分内容，确认后将{action}。",
+            style="yellow",
         )
 
         self.console.print(
-            f"  操作类型：{request.action.value}",
-        )
-
-        # !r 使用 repr() 展示字符串，
-        # 避免路径中的换行符等控制字符干扰授权提示。
-        if request.path is not None:
-            self.console.print(
-                f"  请求路径：{request.path!r}",
-                markup=False,
-            )
-
-        # 同时展示解析后的真实目标。
-        # 如果原始路径是符号链接，用户可以看到实际操作对象。
-        if result.target is not None:
-            self.console.print(
-                f"  实际目标：{str(result.target)!r}",
-                markup=False,
-            )
-
-        self.console.print(
-            f"  申请原因：{result.reason}",
+            f"  [y] {action}  [v] 查看完整 Diff  [n] 拒绝",
             markup=False,
         )
 
-        self.console.print()
-
         self.console.print(
-            "  是否允许本次操作？[y/N] ",
+            "  请选择 [y/v/N]：",
             style="bold yellow",
+            markup=False,
             end="",
         )
 
         try:
-            # 去除首尾空格并统一为小写。
-            # 用户输入 Y、y、YES 或 yes 均表示明确允许。
             answer = input("").strip().lower()
 
         except EOFError:
-            # 输入流关闭，无法获得用户授权。
             self.console.print()
             return False
 
-        # 只有明确肯定才允许执行。
-        # 直接回车、输入 n 或其他内容都视为拒绝。
+        if answer == "v":
+            return None
+
         return answer in {"y", "yes"}
+
+    def _print_diff_line(
+        self, line: str, *, header: bool = False, folded: bool = False,
+    ) -> None:
+        if header:
+            style = "bold"
+        elif line.startswith("@@"):
+            style = "cyan"
+        elif line.startswith("+"):
+            style = "green"
+        elif line.startswith("-"):
+            style = "red"
+        else:
+            style = "dim"
+
+        # 完整视图和折叠视图都要避免终端执行文件中的控制字符。
+        if folded:
+            line = line[:121]
+        visible = "".join(
+            char if char.isprintable() or char == "\t" else repr(char)[1:-1]
+            for char in line.removesuffix("\r")
+        )
+        if folded:
+            visible = _brief(visible.expandtabs(4), limit=min(120, self.console.width - 1))
+        self.console.print(Text(visible, style=style), soft_wrap=not folded)
+
+    def _ask_read_scope(self) -> ReadScope | None:
+        """单文件读取与批量搜索共用同一组授权选项。"""
+        self.console.print()
+        self.console.print(
+            "  选择 t 或 s 后，后续工具也可读取所列路径的完整内容，包括更新后的内容。",
+            style="yellow",
+        )
+        self.console.print(
+            "  [y] 仅本次    [t] 本轮任务    [s] 本次会话    [n] 拒绝",
+            markup=False,
+        )
+        self.console.print(
+            "  请选择 [y/t/s/N]：", style="bold yellow", markup=False, end="",
+        )
+        try:
+            answer = input("").strip().lower()
+        except EOFError:
+            self.console.print()
+            return None
+
+        return {
+            "y": ReadScope.ONCE,
+            "yes": ReadScope.ONCE,
+            "t": ReadScope.TASK,
+            "s": ReadScope.SESSION,
+        }.get(answer)
+
+    def confirm_permission(
+        self,
+        request: PermissionRequest,
+        result: PermissionResult,
+    ) -> ReadScope | None:
+        """展示申请读取的路径与实际目标。"""
+        self._stop_waiting()
+        if not sys.stdin.isatty() or not self.console.is_terminal:
+            return None
+
+        self.console.print()
+        self.console.print("  ⚠ 需要读取授权", style="bold yellow")
+        self.console.print(f"  请求路径：{request.path!r}", markup=False)
+        self.console.print(f"  实际目标：{str(result.target)!r}", markup=False)
+        self.console.print(f"  申请原因：{result.reason}", markup=False)
+        return self._ask_read_scope()
 
     def confirm_file_change(
         self,
@@ -373,39 +520,22 @@ class TurnDisplay(AgentEvents):
             markup=False,
         )
 
+        if change.before.existed:
+            decision = self._confirm_diff_preview(change.diff)
+        else:
+            decision = self._confirm_new_file_preview(change)
+
+        if decision is not None:
+            return decision
+
         self.console.print()
         self.console.print(
             "  修改预览",
             style="bold cyan",
         )
 
-        for line in change.diff.split("\n"):
-            if line.startswith(("--- ", "+++ ")):
-                style = "bold"
-
-            elif line.startswith("@@"):
-                style = "cyan"
-
-            elif line.startswith("+"):
-                style = "green"
-
-            elif line.startswith("-"):
-                style = "red"
-
-            else:
-                style = "dim"
-
-            # 将控制字符转为可见文本，避免文件内容影响终端显示。
-            visible = "".join(
-                char if char.isprintable() or char == "\t"
-                else repr(char)[1:-1]
-                for char in line.removesuffix("\r")
-            )
-
-            self.console.print(
-                Text(visible, style=style),
-                soft_wrap=True,
-            )
+        for index, line in enumerate(change.diff.removesuffix("\n").split("\n")):
+            self._print_diff_line(line, header=index < 2)
 
         self.console.print()
         self.console.print(
@@ -429,13 +559,13 @@ class TurnDisplay(AgentEvents):
         *,
         pattern: str,
         targets: tuple[Path, ...],
-    ) -> bool:
-        """展示批量读取申请，并获取本次授权。"""
+    ) -> ReadScope | None:
+        """展示批量读取申请，并获取授权范围。"""
 
         self._stop_waiting()
 
-        if not targets or not sys.stdin.isatty():
-            return False
+        if not targets or not sys.stdin.isatty() or not self.console.is_terminal:
+            return None
 
         self.console.print()
         self.console.print(
@@ -463,20 +593,7 @@ class TurnDisplay(AgentEvents):
             style="yellow",
         )
 
-        self.console.print(
-            "  是否允许本次搜索读取以上全部文件？[y/N] ",
-            style="bold yellow",
-            end="",
-        )
-
-        try:
-            answer = input("").strip().lower()
-
-        except EOFError:
-            self.console.print()
-            return False
-
-        return answer in {"y", "yes"}
+        return self._ask_read_scope()
 
     def on_tool_started(
             self,

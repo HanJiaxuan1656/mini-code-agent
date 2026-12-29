@@ -6,6 +6,7 @@ from unittest.mock import Mock, call
 import pytest
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.permissions.schemas import ReadScope
 from mini_agent.agent.loop import MaxStepsExceededError, run_agent
 from mini_agent.cli.app import run_cli
 from mini_agent.cli.display import TurnDisplay
@@ -63,6 +64,30 @@ def test_last_step_can_answer_with_file_content(tmp_path):
     assert messages[3]["content"] == "蓝色"
 
 
+@pytest.mark.parametrize("scope, expected_prompts", [
+    (ReadScope.ONCE, 3), (ReadScope.TASK, 2), (ReadScope.SESSION, 1),
+])
+def test_read_scope_across_steps_and_turns(tmp_path, monkeypatch, scope, expected_prompts):
+    """第一轮连续两步读取，第二轮再读同一文件。"""
+    (tmp_path / "demo.html").write_bytes(b"abc")
+    read = StreamFinished("tool_calls", tool_calls=(
+        ToolCall("read", "read_file", '{"path":"demo.html"}'),
+    ))
+    client = ScriptedClient(
+        [read], [read], [TextDelta("完成"), STOP],
+        [read], [TextDelta("完成"), STOP],
+    )
+    inputs = iter(["第一轮", "第二轮", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(inputs))
+    confirm = Mock(return_value=scope)
+    monkeypatch.setattr(TurnDisplay, "confirm_permission", confirm)
+    with asyncio.Runner() as runner:
+        run_cli(runner, client, workspace=tmp_path)
+    assert confirm.call_count == expected_prompts
+    for index in (1, 2, 4):
+        assert client.requests[index][0][-1]["content"] == "abc"
+
+
 def test_multiple_tool_calls_and_error_recovery(tmp_path):
     """首个文件名写错，同批调用继续执行，下一步用新 ID 修正文件名。"""
     (tmp_path / "README.md").write_text("Python 项目", encoding="utf-8")
@@ -83,7 +108,7 @@ def test_multiple_tool_calls_and_error_recovery(tmp_path):
     # 拼错的 requirement.txt 需要授权。模拟同意后才会真正检查文件是否存在，
     # 以免把“未授权”当成 S12 要验证的“文件不存在”。
     events = Mock(spec=AgentEvents)
-    events.confirm_permission.return_value = True
+    events.confirm_permission.return_value = ReadScope.ONCE
     asyncio.run(run_agent(client, messages, workspace=tmp_path, max_steps=3, events=events))
     events.confirm_permission.assert_called_once()
     assert events.confirm_permission.call_args.args[0].path == "requirement.txt"
@@ -135,7 +160,7 @@ def test_denied_read_does_not_interrupt_batch(tmp_path):
 def test_last_step_stops_before_executing_another_tool(tmp_path, monkeypatch):
     executed = []
 
-    def record_call(call, *, workspace, events=None, changes=None):
+    def record_call(call, *, workspace, events=None, changes=None, permissions=None):
         executed.append(call.id)
         return {"role": "tool", "tool_call_id": call.id, "content": "已读"}
 

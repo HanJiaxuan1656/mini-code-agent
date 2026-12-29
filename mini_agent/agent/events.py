@@ -3,6 +3,7 @@ from pathlib import Path
 from mini_agent.permissions.schemas import (
     PermissionRequest,
     PermissionResult,
+    ReadScope,
 )
 from mini_agent.changes.manager import FileChange
 
@@ -22,13 +23,9 @@ class AgentEvents:
         self,
         request: PermissionRequest,
         result: PermissionResult,
-    ) -> bool:
-        """请求用户确认本次工具操作是否允许执行。"""
-
-        # 默认情况下没有真实用户交互能力。
-        # 例如离线调用 Agent Loop 或后台运行时，
-        # 不能因为缺少确认界面就自动获得操作权限。
-        return False
+    ) -> ReadScope | None:
+        """选择读取授权范围。无法交互时默认拒绝。"""
+        return None
 
     def confirm_file_change(
         self,
@@ -44,11 +41,9 @@ class AgentEvents:
         *,
         pattern: str,
         targets: tuple[Path, ...],
-    ) -> bool:
-        """请求用户授权本次搜索读取指定的一组文件。"""
-
-        # 没有交互能力时，默认拒绝批量读取。
-        return False
+    ) -> ReadScope | None:
+        """选择本次搜索所列文件的读取授权范围。"""
+        return None
 
     def on_tool_started(
         self,

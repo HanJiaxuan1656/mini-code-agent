@@ -16,6 +16,7 @@ from mini_agent.llm.exceptions import (
     LLMError,
 )
 from mini_agent.changes.manager import ChangeManager
+from mini_agent.permissions.manager import PermissionManager
 from mini_agent.tools.exceptions import ToolError
 
 
@@ -32,6 +33,7 @@ def run_cli(
 
     # 修改记录需要跨越多轮对话，因此在会话开始时创建一次。
     changes = ChangeManager(workspace) if workspace is not None else None
+    permissions = PermissionManager()
 
     # 普通终端输出
     console = Console(
@@ -163,6 +165,7 @@ def run_cli(
                     workspace=workspace,
                     events=display,
                     changes=changes,
+                    permissions=permissions,
                 )
             )
 

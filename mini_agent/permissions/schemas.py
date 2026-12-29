@@ -34,12 +34,19 @@ class Decision(StrEnum):
     DENY = "deny"
 
 
+class ReadScope(StrEnum):
+    """用户明确同意的文件读取范围。"""
+
+    ONCE = "once"
+    TASK = "task"
+    SESSION = "session"
+
+
 @dataclass(frozen=True)
 class PermissionRequest:
     """描述工具希望执行的操作。
 
     由具体工具创建，交给权限模块进行判断。
-    当前阶段只有 read_file，后续可以继续扩展操作类型。
     """
 
     # 操作类型，例如 Action.READ

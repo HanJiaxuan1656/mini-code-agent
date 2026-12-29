@@ -11,6 +11,7 @@ from mini_agent.permissions.schemas import (
     Decision,
     PermissionRequest,
     PermissionResult,
+    ReadScope,
 )
 from mini_agent.tools.base import Tool
 from mini_agent.tools.context import ToolContext
@@ -189,7 +190,13 @@ class GrepTool(Tool):
                 stats.skipped += 1
                 continue
 
-            if result.decision == Decision.ASK:
+            cached = (
+                context.permissions is not None
+                and context.permissions.is_approved(
+                    request, result, workspace=context.workspace,
+                )
+            )
+            if result.decision == Decision.ASK and not cached:
                 pending.append(
                     PendingRead(
                         path=entry.path,
@@ -199,7 +206,7 @@ class GrepTool(Tool):
                 )
                 continue
 
-            if result.decision == Decision.ALLOW:
+            if result.decision == Decision.ALLOW or cached:
                 yield from self._search_file(
                     path=entry.path,
                     target=expected,
@@ -234,12 +241,12 @@ class GrepTool(Tool):
             if item.result.target is not None
         )
 
-        approved = context.events.confirm_batch_read(
+        scope = context.events.confirm_batch_read(
             pattern=self.pattern,
             targets=targets,
         )
 
-        if approved is not True:
+        if not isinstance(scope, ReadScope):
             stats.unapproved += len(pending)
             return
 
@@ -258,6 +265,11 @@ class GrepTool(Tool):
             if checked != item.result or checked.target is None:
                 stats.skipped += 1
                 continue
+
+            if context.permissions is not None:
+                context.permissions.remember(
+                    item.request, checked, scope, workspace=context.workspace,
+                )
 
             yield from self._search_file(
                 path=item.path,

@@ -10,12 +10,13 @@ import pytest
 from rich.console import Console
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.permissions.manager import PermissionManager
 from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.cli.display import TurnDisplay
 from mini_agent.llm.schemas import ToolCall
 from mini_agent.llm.usage import SessionUsage
 from mini_agent.permissions.policy import evaluate_permission
-from mini_agent.permissions.schemas import Action, Decision, PermissionRequest
+from mini_agent.permissions.schemas import Action, Decision, PermissionRequest, ReadScope
 from mini_agent.tools.exceptions import ToolPermissionError
 from mini_agent.tools.read_file import ReadFileTool, read_file
 
@@ -73,7 +74,7 @@ def test_terminal_approval(tmp_path, monkeypatch, interactive, answer, approved)
     """只模拟终端输入，保留真实的权限判断、Rich 展示和工具执行流程。"""
     (tmp_path / "config.yaml").write_text("授权后可见", encoding="utf-8")
     output = StringIO()
-    display = TurnDisplay(Console(file=output, width=200), SessionUsage(), verbose=False)
+    display = TurnDisplay(Console(file=output, width=200, force_terminal=True, color_system=None), SessionUsage(), verbose=False)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
     prompt = Mock(side_effect=[answer])
     monkeypatch.setattr("builtins.input", prompt)
@@ -138,7 +139,7 @@ def test_swapped_target_requires_new_approval(tmp_path, monkeypatch):
         else:
             link.unlink()
         _link_directory(link, second)
-        return True
+        return ReadScope.SESSION
 
     events = Mock(spec=AgentEvents)
     events.confirm_permission.side_effect = switch_directory
@@ -150,6 +151,34 @@ def test_swapped_target_requires_new_approval(tmp_path, monkeypatch):
     events.confirm_permission.assert_called_once()
     events.on_tool_started.assert_not_called()
     execute.assert_not_called()
+
+
+def test_cached_read_rechecks_alias_and_policy(tmp_path):
+    first, second = tmp_path / "first", tmp_path / "second"
+    for folder in (first, second):
+        folder.mkdir()
+        (folder / "config.yaml").write_text(folder.name, encoding="utf-8")
+    link = tmp_path / "current"
+    _link_directory(link, first)
+    permissions = PermissionManager()
+    events = Mock(spec=AgentEvents)
+    events.confirm_permission.side_effect = [ReadScope.SESSION, None, None]
+
+    def read(name):
+        call = ToolCall("read", "read_file", '{"path":"' + name + '/config.yaml"}')
+        return execute_tool_call(
+            call, workspace=tmp_path, events=events, permissions=permissions,
+        )["content"]
+
+    assert read("current") == read("current") == "first"
+    assert "未授权" in read("first")
+    if link.is_junction():
+        link.rmdir()
+    else:
+        link.unlink()
+    _link_directory(link, second)
+    assert "未授权" in read("current")
+    assert events.confirm_permission.call_count == 3
 
 
 def test_grep_rechecks_directory_after_batch_approval(tmp_path, monkeypatch):
@@ -164,7 +193,7 @@ def test_grep_rechecks_directory_after_batch_approval(tmp_path, monkeypatch):
         assert targets == ((original / "note.txt").resolve(),)
         original.rename(other)
         _link_directory(original, other)
-        return True
+        return ReadScope.SESSION
 
     events = Mock(spec=AgentEvents)
     events.confirm_batch_read.side_effect = approve

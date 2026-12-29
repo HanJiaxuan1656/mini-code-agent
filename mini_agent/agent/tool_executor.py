@@ -10,6 +10,7 @@ from mini_agent.permissions.schemas import (
     Action,
     Decision,
     PermissionRequest,
+    ReadScope,
 )
 from mini_agent.tools.definitions import TOOL_REGISTRY
 from mini_agent.tools.exceptions import (
@@ -18,67 +19,53 @@ from mini_agent.tools.exceptions import (
 )
 from mini_agent.tools.file_change import FileChangeTool
 from mini_agent.changes.manager import ChangeManager
+from mini_agent.permissions.manager import PermissionManager
+
 
 def _authorize(
     request: PermissionRequest,
     *,
     workspace: Path,
     events: AgentEvents,
+    permissions: PermissionManager,
 ) -> Path | None:
     """统一处理权限决策，返回获得授权的目标路径。"""
 
-    # 权限模块负责检查工作区边界、敏感文件和操作类型。
-    # 它不直接与用户交互。
-    result = evaluate_permission(
-        request,
-        workspace=workspace,
-    )
-
-    # 明确禁止的操作直接拒绝，不允许模型或用户临时放行。
+    result = evaluate_permission(request, workspace=workspace)
     if result.decision == Decision.DENY:
         raise ToolPermissionError(result.reason)
+    if result.decision == Decision.ALLOW:
+        return result.target
 
-    # 需要授权的操作由交互层向用户询问。
-    if result.decision == Decision.ASK:
+    if (
+        result.decision != Decision.ASK
+        or request.action != Action.READ
+        or result.target is None
+    ):
+        raise ToolPermissionError("无法确认本次读取权限。")
 
-        allowed = events.confirm_permission(
-            request,
-            result,
-        )
+    if permissions.is_approved(request, result, workspace=workspace):
+        return result.target
 
-        # 只有明确返回 True 才认为授权成功。
-        if allowed is not True:
-            raise ToolPermissionError(
-                "用户未授权本次操作。"
-            )
+    scope = events.confirm_permission(request, result)
+    if not isinstance(scope, ReadScope):
+        raise ToolPermissionError("用户未授权本次操作。")
 
-        # 用户思考期间，文件或符号链接可能发生变化。
-        # 再次检查请求，确认实际目标和权限决策没有改变。
-        checked = evaluate_permission(
-            request,
-            workspace=workspace,
-        )
+    # 只有授权期间目标和权限都未发生变化，才能保存这次授权。
+    checked = evaluate_permission(request, workspace=workspace)
+    if checked != result:
+        raise ToolPermissionError("授权期间目标或权限发生变化，请重新请求。")
 
-        if checked != result:
-            raise ToolPermissionError(
-                "授权期间目标或权限发生变化，请重新请求。"
-            )
+    permissions.remember(request, checked, scope, workspace=workspace)
+    return checked.target
 
-    elif result.decision != Decision.ALLOW:
-        # 防止未来增加新的决策类型后，
-        # 执行器因为没有处理而意外放行。
-        raise ToolPermissionError(
-            "无法识别权限决策。"
-        )
-
-    # 当前操作已被直接允许，或者已经获得用户授权。
-    return result.target
 
 def _prepare_write_target(
     request: PermissionRequest,
     *,
     workspace: Path,
     events: AgentEvents,
+    permissions: PermissionManager,
 ) -> Path:
     """检查写入目标，并取得准备修改方案需要的读取权限。"""
 
@@ -106,6 +93,7 @@ def _prepare_write_target(
         read_request,
         workspace=workspace,
         events=events,
+        permissions=permissions,
     )
 
     if read_target != result.target:
@@ -115,12 +103,14 @@ def _prepare_write_target(
 
     return result.target
 
+
 def execute_tool_call(
     call: ToolCall,
     *,
     workspace: Path,
     events: AgentEvents | None = None,
     changes: ChangeManager | None = None,
+    permissions: PermissionManager | None = None,
 ) -> ChatCompletionToolMessageParam:
     """统一完成工具参数校验、权限检查、执行和结果回传。"""
 
@@ -128,6 +118,9 @@ def execute_tool_call(
     # 默认实现无法确认权限，因此 ASK 操作会被拒绝。
     if events is None:
         events = AgentEvents()
+
+    if permissions is None:
+        permissions = PermissionManager()
 
     try:
         # 第一步：查找工具、解析 JSON、校验参数，
@@ -152,6 +145,7 @@ def execute_tool_call(
                 request,
                 workspace=workspace,
                 events=events,
+                permissions=permissions,
             )
 
         else:
@@ -159,6 +153,7 @@ def execute_tool_call(
                 request,
                 workspace=workspace,
                 events=events,
+                permissions=permissions,
             )
 
         # 第四步：只有获得授权后，才通知 CLI 工具即将执行。
@@ -174,6 +169,7 @@ def execute_tool_call(
             target=target,
             events=events,
             changes=changes,
+            permissions=permissions,
         )
 
         # 第六步：将上下文交给具体工具。

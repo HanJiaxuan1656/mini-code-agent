@@ -3,6 +3,7 @@ from pathlib import Path
 
 from mini_agent.agent.events import AgentEvents
 from mini_agent.changes.manager import ChangeManager
+from mini_agent.permissions.manager import PermissionManager
 
 @dataclass(frozen=True)
 class ToolContext:
@@ -39,3 +40,6 @@ class ToolContext:
 
     # 同一个工作区会话共享修改管理器，以保留最近一次撤销记录。
     changes: ChangeManager | None = None
+
+    # Grep 在遍历过程中与单文件读取共享授权。
+    permissions: PermissionManager | None = None

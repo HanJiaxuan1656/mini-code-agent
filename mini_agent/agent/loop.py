@@ -15,6 +15,7 @@ from mini_agent.llm.schemas import (
 from mini_agent.agent.events import AgentEvents
 from mini_agent.tools.definitions import TOOL_DEFINITIONS
 from mini_agent.changes.manager import ChangeManager
+from mini_agent.permissions.manager import PermissionManager
 
 
 class MaxStepsExceededError(Exception):
@@ -70,6 +71,7 @@ async def run_agent(
     workspace: Path | None,
     events: AgentEvents | None = None,
     changes: ChangeManager | None = None,
+    permissions: PermissionManager | None = None,
     max_steps: int = 200,
 ) -> None:
     """执行一轮任务，在临时 messages 中保存完整消息。"""
@@ -79,6 +81,12 @@ async def run_agent(
 
     if events is None:
         events = AgentEvents()
+
+    if permissions is None:
+        permissions = PermissionManager()
+
+    # 每次用户提问开启新任务，同轮的所有模型步骤共享读取授权。
+    permissions.begin_task()
 
     for step in range(1, max_steps + 1):
         # 等待网络响应之前，先通知 CLI。
@@ -118,6 +126,7 @@ async def run_agent(
                 workspace=workspace,
                 events=events,
                 changes=changes,
+                permissions=permissions,
             )
 
             messages.append(tool_message)
