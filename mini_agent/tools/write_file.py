@@ -14,7 +14,7 @@ class WriteFileTool(FileChangeTool):
 
     description: ClassVar[str] = (
         "创建 UTF-8 文本文件，或使用完整内容覆盖已有文件。"
-        "父目录必须存在。修改已有文件的局部内容时优先使用 edit_file。"
+        "经确认会一并创建缺失的父目录。修改已有文件的局部内容时优先使用 edit_file。"
         "写入前需要用户确认修改差异。"
     )
 

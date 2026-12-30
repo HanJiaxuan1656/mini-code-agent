@@ -13,6 +13,7 @@ class AttemptUsage:
     # 请求失败或服务端未返回 Usage 时保持为 None
     usage: TokenUsage | None = None
 
+
 @dataclass
 class SessionUsage:
     """记录当前会话中模型请求的累计用量。"""
@@ -27,6 +28,10 @@ class SessionUsage:
     input_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
+
+    # 缓存命中属于输入的一部分，不能重复计入总量。
+    cached_tokens: int = 0
+    unknown_cache_count: int = 0
 
     # 未获取到 Usage 的请求次数
     unknown_usage_count: int = 0
@@ -51,6 +56,11 @@ class SessionUsage:
             self.retry_count += 1
 
         # 未收到用量信息时单独记录，不能视为零消耗
+        if usage is None or usage.cached_tokens is None:
+            self.unknown_cache_count += 1
+        else:
+            self.cached_tokens += usage.cached_tokens
+
         if usage is None:
             self.unknown_usage_count += 1
             return

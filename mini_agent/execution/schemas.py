@@ -1,3 +1,4 @@
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,7 +58,16 @@ def pytest_summary(result: ExecutionResult) -> str:
             5: "未收集到测试",
         }.get(result.returncode, "测试异常结束")
     code = result.returncode if result.returncode is not None else "无"
-    return f"{status} · 退出码 {code} · {result.elapsed_seconds:.2f}s"
+    summary = f"{status} · 退出码 {code} · {result.elapsed_seconds:.2f}s"
+
+    # 只展示 pytest 最后一行明确报告的计数，不按进度点猜测，也不据此判断成败。
+    if not result.timed_out and result.stdout.strip():
+        last = result.stdout.rstrip().splitlines()[-1].strip(" =")
+        count = r"\d+ (?:passed|failed|skipped|errors?|xfailed|xpassed|deselected|warnings?)"
+        match = re.fullmatch(rf"({count}(?:, {count})*) in \d+(?:\.\d+)?s", last)
+        if match:
+            summary += f" · pytest 报告 {match[1]}"
+    return summary
 
 
 def build_test_plan(workspace: Path) -> ExecutionPlan:

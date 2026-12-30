@@ -134,3 +134,46 @@ def test_terminal_requires_visible_diff_and_explicit_yes(
         assert "\x1b[2J" not in text
     else:
         prompt.assert_not_called()
+
+
+@pytest.mark.parametrize("answer", ["n", "y"])
+def test_nested_preview_and_approval_wait(tmp_path, monkeypatch, answer):
+    output = StringIO()
+    console = Console(file=output, force_terminal=True, color_system=None, width=240)
+    now = [0.0]
+    monkeypatch.setattr("mini_agent.cli.display.perf_counter", lambda: now[0])
+    # 两次调用计时点相隔 62 秒，其中审批输入占用 60 秒。
+    monkeypatch.setattr("mini_agent.agent.tool_executor.perf_counter", iter([0.0, 62.0]).__next__)
+    display = TurnDisplay(console, SessionUsage(), verbose=False)
+    monkeypatch.setattr(sys, "stdin", Mock(isatty=lambda: True))
+
+    def confirm(prompt):
+        assert not (tmp_path / "src").exists()
+        assert "将同时创建以下目录" in output.getvalue()
+        assert "+ 'src'" in output.getvalue() and "+ 'src/pkg'" in output.getvalue()
+        now[0] += 60
+        return answer
+
+    monkeypatch.setattr("builtins.input", confirm)
+    invoke(tmp_path, display, path="src/pkg/main.py", content="pass")
+    assert (tmp_path / "src").exists() == (answer == "y")
+    assert display.tools.waiting == 60 and display.tools.execution == 2
+    assert display.tools.failed == int(answer == "n")
+    assert display.tool_count == 1
+
+
+def test_file_parent_explained_before_approval(tmp_path):
+    (tmp_path / "src").write_bytes(b"user")
+    events = Mock(spec=AgentEvents)
+    result = invoke(tmp_path, events, path="src/pkg/main.py", content="pass")
+    assert "不是目录" in result and str(tmp_path) not in result
+    events.confirm_file_change.assert_not_called()
+    assert (tmp_path / "src").read_bytes() == b"user"
+
+
+@pytest.mark.parametrize("path", ["../outside/a.py", ".git/new/a.py", "pkg/.env"])
+def test_nested_denial_never_creates_directory(tmp_path, path):
+    root = tmp_path / "work"
+    root.mkdir()
+    assert "禁止" in invoke(root, path=path, content="pass")
+    assert not list(root.iterdir()) and not (tmp_path / "outside").exists()

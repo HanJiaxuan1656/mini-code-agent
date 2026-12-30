@@ -645,3 +645,37 @@ def test_cli_write_then_undo_across_turns(tmp_path, monkeypatch):
     assert result["role"] == "tool" and result["tool_call_id"] == "w"
     assert "已成功修改" in result["content"]
     assert "/undo" in client.requests[-1][0][-2]["content"]
+
+
+def test_create_nested_project_then_run_real_tests(tmp_path):
+    """模拟模型规划，实际生成多级文件并运行本地 pytest。"""
+    files = {
+        "src/billing/fee.py": "def fee(n):\n    return 0 if n >= 100 else 8\n",
+        "tests/test_fee.py": (
+            "from src.billing.fee import fee\n"
+            "def test_fee():\n    assert (fee(99), fee(100)) == (8, 0)\n"
+        ),
+        "README.md": "满 100 免运费。",
+    }
+    writes = tuple(
+        ToolCall(name, "write_file", json.dumps({"path": name, "content": content}))
+        for name, content in files.items()
+    )
+    client = ScriptedClient(
+        todo_step("change_and_tests"), update_step("in_progress"),
+        [StreamFinished("tool_calls", tool_calls=writes)], repair_step("verify", "run_tests"),
+        update_step("completed"), [TextDelta("已验证"), STOP],
+    )
+    events = Mock(spec=AgentEvents)
+    events.confirm_file_change.return_value = True
+    events.confirm_execution.return_value = True
+    messages = [{"role": "user", "content": "创建运费模块并验证"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events,
+                          changes=ChangeManager(tmp_path)))
+    for name, content in files.items():
+        assert (tmp_path / name).read_text(encoding="utf-8") == content
+    result = next(m for m in messages if m.get("tool_call_id") == "verify")
+    assert "测试通过" in result["content"] and "pytest 报告 1 passed" in result["content"]
+    assert events.on_todo_progress.call_args.args[1].satisfied
+    assert events.confirm_file_change.call_count == 3
+    events.confirm_execution.assert_called_once()

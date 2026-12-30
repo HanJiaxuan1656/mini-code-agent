@@ -73,6 +73,9 @@ class AgentEvents:
 
         pass
 
+    def on_tool_duration(self, seconds: float) -> None:
+        """记录一次调用的总耗时，包括校验、审批和执行。"""
+
     def on_tool_finished(self, name: str, error: str | None) -> None:
         # error 为 None 表示成功。参数校验失败时，调用方可能只收到这一条失败通知。
         pass

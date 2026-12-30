@@ -1,6 +1,7 @@
 import os
 from inspect import isawaitable
 from pathlib import Path
+from time import perf_counter
 
 from openai.types.chat import ChatCompletionToolMessageParam
 
@@ -178,6 +179,7 @@ async def execute_tool_call(
         hooks = ToolHooks()
 
     # 参数错误和提前拒绝也会产生结果，但不会发出开始通知。
+    started_at = perf_counter()
     started = False
     try:
         # 第一步：查找工具、解析 JSON、校验参数，
@@ -260,6 +262,9 @@ async def execute_tool_call(
     else:
         error = None
         error_type = None
+    finally:
+        # 审批可能早于 on_tool_started，参数错误和中断也需要计时。
+        events.on_tool_duration(perf_counter() - started_at)
 
     # 一次调用只发一次结束通知。后置 Hook 只收到摘要，不含工具正文。
     events.on_tool_finished(call.name, error)

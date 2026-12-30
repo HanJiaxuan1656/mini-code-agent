@@ -151,3 +151,111 @@ def test_parent_redirected_to_equal_content(manager, undo):
             manager.apply(change)
     assert (other / "a.py").read_bytes() == expected
     assert (root / "original/a.py").read_bytes() == expected
+
+
+@pytest.mark.parametrize("add_file", [True, False])
+def test_nested_creation_undo_only_own_empty_dirs(manager, add_file):
+    existing = manager.workspace / "src"
+    existing.mkdir()
+    folder = existing / "pkg" / "lib"
+    change = prepare(manager, b"content", "src/pkg/lib/a.py")
+    assert change.missing_dirs == (folder.parent, folder)
+    assert not folder.parent.exists()
+    manager.apply(change)
+    assert (folder / "a.py").read_bytes() == b"content"
+    if add_file:
+        (folder / "other.py").write_bytes(b"keep")
+    manager.undo()
+    assert existing.is_dir() and not (folder / "a.py").exists()
+    if add_file:
+        assert (folder / "other.py").read_bytes() == b"keep"
+    else:
+        assert not folder.parent.exists()
+
+
+def test_directory_appears_while_approving(manager):
+    change = prepare(manager, b"new", "src/pkg/a.py")
+    (manager.workspace / "src").mkdir()
+    with pytest.raises(ToolExecutionError, match="父目录"):
+        manager.apply(change)
+    assert list((manager.workspace / "src").iterdir()) == []
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_real_parent_replaced_at_same_path(manager, undo):
+    folder = manager.workspace / "src"
+    folder.mkdir()
+    change = prepare(manager, b"new", "src/a.py")
+    if undo:
+        manager.apply(change)
+    folder.rename(manager.workspace / "old")
+    folder.mkdir()
+    if undo:
+        (folder / "a.py").write_bytes(b"new")
+    with pytest.raises(ToolExecutionError, match="父目录"):
+        manager.undo() if undo else manager.apply(change)
+    assert (folder / "a.py").exists() == undo
+
+
+def test_nested_publish_failure_cleans_dirs_and_preserves_undo(manager):
+    manager.apply(prepare(manager, b"old"))
+    change = prepare(manager, b"new", "src/lib/a.py")
+    publish = "os.rename" if os.name == "nt" else "os.link"
+    with patch(publish, side_effect=PermissionError), pytest.raises(ToolPermissionError):
+        manager.apply(change)
+    assert not (manager.workspace / "src").exists()
+    manager.undo()
+    assert not (manager.workspace / "main.py").exists()
+
+
+def test_new_file_race_does_not_replace_user_file(manager):
+    change = prepare(manager, b"agent", "src/a.py")
+    publish = "os.rename" if os.name == "nt" else "os.link"
+    original = os.rename if os.name == "nt" else os.link
+
+    def race(temp, target):
+        target.write_bytes(b"user")
+        original(temp, target)
+
+    with patch(publish, side_effect=race), pytest.raises(ToolExecutionError, match="同名"):
+        manager.apply(change)
+    assert change.after.path.read_bytes() == b"user"
+    assert list(change.after.path.parent.iterdir()) == [change.after.path]
+
+
+def test_interrupted_nested_mkdir_keeps_existing_content(manager, monkeypatch):
+    root = manager.workspace
+    parent = root / "existing"
+    parent.mkdir()
+    change = prepare(manager, b"new", "existing/pkg/lib/a.py")
+    original = type(root).mkdir
+
+    def stop_second(path):
+        if path.name == "lib":
+            raise KeyboardInterrupt
+        original(path)
+
+    monkeypatch.setattr(type(root), "mkdir", stop_second)
+    with pytest.raises(KeyboardInterrupt):
+        manager.apply(change)
+    assert list(parent.iterdir()) == []
+
+
+def test_redirected_parent_cannot_create_dirs_outside_workspace(tmp_path):
+    root = tmp_path / "workspace"
+    folder = root / "src"
+    outside = tmp_path / "outside"
+    folder.mkdir(parents=True)
+    outside.mkdir()
+    manager = ChangeManager(root)
+    change = prepare(manager, b"agent", "src/pkg/a.py")
+    folder.rename(root / "old")
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(outside), str(folder))
+    else:
+        folder.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ToolPermissionError):
+        manager.apply(change)
+    assert not list(outside.iterdir())

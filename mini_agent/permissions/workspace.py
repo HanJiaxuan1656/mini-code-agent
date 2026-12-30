@@ -72,6 +72,9 @@ def resolve_workspace_path(
             )
         )
 
+    except NotADirectoryError as exc:
+        raise ToolExecutionError("父路径不是目录，请检查路径中的文件名。") from exc
+
     except PermissionError as exc:
         raise ToolPermissionError(
             "没有权限访问目标路径。"

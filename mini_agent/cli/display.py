@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
 import sys
@@ -107,11 +107,37 @@ def print_welcome(
     )
 
 
+@dataclass
+class ToolStats:
+    """串行工具调用的会话累计值，轮次统计取快照差值。"""
+
+    finished: int = 0
+    failed: int = 0
+    elapsed: float = 0.0
+    waiting: float = 0.0
+
+    @property
+    def execution(self) -> float:
+        return max(0.0, self.elapsed - self.waiting)
+
+
+def _cache_summary(before: SessionUsage, after: SessionUsage) -> str:
+    requests = after.request_count - before.request_count
+    missing = after.unknown_cache_count - before.unknown_cache_count
+    hits = after.cached_tokens - before.cached_tokens
+    if missing == requests:
+        return "缓存命中未知"
+    if missing:
+        return f"已知缓存命中 {hits:,}（{missing} 次未知）"
+    inputs = after.input_tokens - before.input_tokens
+    return f"缓存命中 {hits:,}，未命中 {inputs - hits:,}"
+
+
 def print_session_usage(
     console: Console,
     stats: SessionUsage,
     turns: int,
-    tools: int,
+    tools: ToolStats,
 ) -> None:
     """使用表格展示当前会话的累计用量。"""
 
@@ -130,11 +156,13 @@ def print_session_usage(
     table.add_row("任务轮数", f"{turns:,}")
     table.add_row("模型请求", f"{stats.request_count:,} 次")
     table.add_row("自动重试", f"{stats.retry_count:,} 次")
-    table.add_row("工具调用", f"{tools:,} 次")
+    table.add_row("工具调用", f"{tools.finished:,} 次")
+    table.add_row("工具成功 / 失败", f"{tools.finished - tools.failed} / {tools.failed}")
 
     table.add_section()
 
     table.add_row("已知输入 Token", f"{stats.input_tokens:,}")
+    table.add_row("输入缓存", _cache_summary(SessionUsage(), stats))
     table.add_row("已知输出 Token", f"{stats.output_tokens:,}")
 
     table.add_row(
@@ -160,6 +188,8 @@ def print_session_usage(
     )
 
     console.print()
+    table.add_row("工具执行耗时", f"{tools.execution:.2f}s")
+    table.add_row("审批等待耗时", f"{tools.waiting:.2f}s")
     console.print(table)
 
 
@@ -172,6 +202,7 @@ class TurnDisplay(AgentEvents):
         stats: SessionUsage,
         *,
         verbose: bool,
+        tools: ToolStats | None = None,
     ):
         self.console = console
         self.stats = stats
@@ -183,11 +214,16 @@ class TurnDisplay(AgentEvents):
         self.before_step = self.before_turn
 
         self.step = 0
-        self.tool_count = 0
+        self.tools = tools if tools is not None else ToolStats()
+        self.before_tools = replace(self.tools)
 
         # 管理等待动画和当前步骤的文本输出状态
         self.status: Status | None = None
         self.has_text = False
+
+    @property
+    def tool_count(self) -> int:
+        return self.tools.finished - self.before_tools.finished
 
     def on_step_started(self, step: int) -> None:
         """每次模型决策开始时展示等待动画。"""
@@ -392,6 +428,14 @@ class TurnDisplay(AgentEvents):
 
         return self._ask_folded_change("应用全部修改")
 
+    def _approval_input(self) -> str:
+        # 只计入阻塞等待审批输入的时间，查看完整 Diff 后的再次确认也累计。
+        started = perf_counter()
+        try:
+            return input("").strip().lower()
+        finally:
+            self.tools.waiting += perf_counter() - started
+
     def _ask_folded_change(self, action: str) -> bool | None:
         """只有显式选择 v 才展开，并重新询问是否写入。"""
         self.console.print()
@@ -413,7 +457,7 @@ class TurnDisplay(AgentEvents):
         )
 
         try:
-            answer = input("").strip().lower()
+            answer = self._approval_input()
 
         except EOFError:
             self.console.print()
@@ -464,7 +508,7 @@ class TurnDisplay(AgentEvents):
             "  请选择 [y/t/s/N]：", style="bold yellow", markup=False, end="",
         )
         try:
-            answer = input("").strip().lower()
+            answer = self._approval_input()
         except EOFError:
             self.console.print()
             return None
@@ -523,6 +567,12 @@ class TurnDisplay(AgentEvents):
             markup=False,
         )
 
+        if change.missing_dirs:
+            base = change.missing_dirs[0].parent
+            self.console.print(Text(f"  将同时创建以下目录（相对 {str(base)!r}）", style="yellow"))
+            for path in change.missing_dirs:
+                self.console.print(Text(f"    + {path.relative_to(base).as_posix()!r}"))
+
         if change.before.existed:
             decision = self._confirm_diff_preview(change.diff)
         else:
@@ -549,7 +599,7 @@ class TurnDisplay(AgentEvents):
         )
 
         try:
-            answer = input("").strip().lower()
+            answer = self._approval_input()
 
         except EOFError:
             self.console.print()
@@ -619,7 +669,7 @@ class TurnDisplay(AgentEvents):
             "  允许本次执行？[y/N] ", style="bold yellow", markup=False, end="",
         )
         try:
-            return input("").strip().lower() in {"y", "yes"}
+            return self._approval_input() in {"y", "yes"}
         except EOFError:
             self.console.print()
             return False
@@ -653,6 +703,9 @@ class TurnDisplay(AgentEvents):
 
         self.console.print(line)
 
+    def on_tool_duration(self, seconds: float) -> None:
+        self.tools.elapsed += seconds
+
     def on_tool_finished(
             self,
             name: str,
@@ -661,9 +714,10 @@ class TurnDisplay(AgentEvents):
         """展示工具执行结果。"""
 
         # 按返回结果的次数统计。参数校验失败也会产生一次结果，但可能没有开始通知。
-        self.tool_count += 1
+        self.tools.finished += 1
 
         if error is not None:
+            self.tools.failed += 1
             self.console.print(
                 f"  └─ {_brief(name)} 失败：{_brief(error)}",
                 style="red",
@@ -694,7 +748,8 @@ class TurnDisplay(AgentEvents):
             self.console.print(Text(f"    #{item.id} {labels[item.status]}  {_brief(item.content)}"))
         if len(items) > len(visible):
             self.console.print(f"    另有 {len(items) - len(visible)} 项", style="dim")
-        issues = (*check.blocked, *check.pending)
+        # 待处理和进行中已显示在清单中，只补充阻塞与验证原因。
+        issues = (*check.blocked, *check.verification_issues)
         for issue in issues if self.verbose else issues[:3]:
             self.console.print(Text(f"    {_brief(issue)}", style="yellow"))
 
@@ -709,16 +764,34 @@ class TurnDisplay(AgentEvents):
         parts = [f"{self.step} 步"]
 
         # 普通对话没有调用工具时省略这一项
-        if self.tool_count:
-            parts.append(f"{self.tool_count} 次工具调用")
+        count = self.tool_count
+        failed = self.tools.failed - self.before_tools.failed
+        if count:
+            parts.append(f"{count} 次工具调用")
 
         parts.append(_tokens(self.before_turn, self.stats))
-        parts.append(f"{elapsed:.2f}s")
+        if count:
+            parts.append(f"工具成功 {count - failed}，失败 {failed}")
+        parts.append(f"总耗时 {elapsed:.2f}s")
 
         # 使用较弱的颜色，减少统计信息对正文的干扰
         self.console.print()
 
         self.console.print(
             "  " + " · ".join(parts),
+            style="dim",
+        )
+
+        before, now = self.before_turn, self.stats
+        self.console.print(
+            f"  已知输入 {now.input_tokens - before.input_tokens:,} · "
+            f"输出 {now.output_tokens - before.output_tokens:,} · "
+            f"{_cache_summary(before, now)} · 重试 {now.retry_count - before.retry_count} 次",
+            style="dim",
+        )
+        self.console.print(
+            f"  模型 {now.total_duration - before.total_duration:.2f}s · "
+            f"工具执行 {self.tools.execution - self.before_tools.execution:.2f}s · "
+            f"审批等待 {self.tools.waiting - self.before_tools.waiting:.2f}s",
             style="dim",
         )

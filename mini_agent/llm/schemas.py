@@ -8,6 +8,8 @@ class TokenUsage:
     input_tokens: int
     output_tokens: int
     total_tokens: int
+    cached_tokens: int | None = None
+
 
 @dataclass(frozen=True)
 class ToolCall:

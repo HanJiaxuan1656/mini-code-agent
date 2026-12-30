@@ -10,6 +10,7 @@ from mini_agent.agent.verification import VerificationState
 class CompletionCheck:
     pending: tuple[str, ...] = ()
     blocked: tuple[str, ...] = ()
+    verification_issues: tuple[str, ...] = ()
 
     @property
     def satisfied(self) -> bool:
@@ -63,6 +64,7 @@ def _verification_issue(item: TodoItem, evidence: VerificationState) -> str | No
 def check_completion(state: TurnState) -> CompletionCheck:
     pending: list[str] = []
     blocked: list[str] = []
+    verification_issues: list[str] = []
     evidence = state.verification
     for item in state.todos.list_items():
         label = f"任务 {item.id}"
@@ -79,6 +81,8 @@ def check_completion(state: TurnState) -> CompletionCheck:
         elif item.status == TodoStatus.IN_PROGRESS:
             pending.append(f"{label} 仍在进行中。")
         elif issue := _verification_issue(item, evidence):
-            pending.append(f"{label} {issue}")
+            message = f"{label} {issue}"
+            pending.append(message)
+            verification_issues.append(message)
 
-    return CompletionCheck(tuple(pending), tuple(blocked))
+    return CompletionCheck(tuple(pending), tuple(blocked), tuple(verification_issues))

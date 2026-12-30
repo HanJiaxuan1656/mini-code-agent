@@ -6,6 +6,7 @@ from rich.console import Console
 
 from mini_agent.agent.loop import MaxStepsExceededError, run_agent
 from mini_agent.cli.display import (
+    ToolStats,
     TurnDisplay,
     print_session_usage,
     print_welcome,
@@ -50,7 +51,7 @@ def run_cli(
 
     # 当前会话累计任务数与工具调用次数
     turns = 0
-    tools = 0
+    tools = ToolStats()
 
     # 展示启动信息
     print_welcome(
@@ -152,6 +153,7 @@ def run_cli(
             console,
             client.usage,
             verbose=verbose,
+            tools=tools,
         )
 
         error: str | None = None
@@ -205,8 +207,6 @@ def run_cli(
         finally:
             # 确保动画和流式文本正确收尾
             display.close_step()
-
-            tools += display.tool_count
 
             if error is not None:
                 error_console.print(

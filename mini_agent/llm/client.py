@@ -199,7 +199,15 @@ def parse_usage(usage: CompletionUsage | None) -> TokenUsage | None:
     if usage is None:
         return None
 
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = getattr(details, "cached_tokens", None)
+    if cached is None:
+        cached = getattr(usage, "prompt_cache_hit_tokens", None)
+    if type(cached) is not int or not 0 <= cached <= usage.prompt_tokens:
+        cached = None
+
     return TokenUsage(
+        cached_tokens=cached,
         input_tokens=usage.prompt_tokens,
         output_tokens=usage.completion_tokens,
         total_tokens=usage.total_tokens,
