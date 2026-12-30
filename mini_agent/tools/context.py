@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.agent.state import TurnState
 from mini_agent.changes.manager import ChangeManager
 from mini_agent.execution.schemas import ExecutionPlan, Executor
 from mini_agent.permissions.manager import PermissionManager
@@ -52,3 +53,7 @@ class ToolContext:
 
     # 写入检查时的文件存在状态。None 表示未进行写入检查。
     write_target_existed: bool | None = None
+
+    # 本轮所有工具共享任务清单和验证状态。
+    # 独立调用工具时允许不提供完整的 Agent 任务状态。
+    state: TurnState | None = None

@@ -20,6 +20,9 @@ class Action(StrEnum):
     # 当前仅允许申请在工作区根目录运行固定测试计划。
     EXECUTE = "execute"
 
+    # 管理当前任务的内存清单，不涉及工作区文件读写。
+    TODO = "todo"
+
 
 class Decision(StrEnum):
     """权限系统可以做出的三种决策。"""

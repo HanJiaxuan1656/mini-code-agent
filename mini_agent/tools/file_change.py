@@ -96,6 +96,10 @@ class FileChangeTool(Tool):
 
         context.changes.apply(change)
 
+        # 只记录已落盘的修改，拒绝或写入失败时版本不变。
+        if context.state is not None:
+            context.state.verification.record_change()
+
         operation = "修改" if change.before.existed else "创建"
 
         return f"已成功{operation}文件：{self.path}"

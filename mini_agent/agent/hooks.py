@@ -67,6 +67,10 @@ class ToolHooks:
 
 
 def read_only(action: Action) -> bool:
-    """只允许浏览目录和读取文件。"""
+    """允许浏览和读取工作区，并管理当前任务清单。"""
 
-    return action in (Action.LIST, Action.READ)
+    return action in (
+        Action.LIST,
+        Action.READ,
+        Action.TODO,
+    )

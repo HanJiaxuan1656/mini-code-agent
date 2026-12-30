@@ -9,7 +9,9 @@ from rich.status import Status
 from rich.table import Table
 from rich.text import Text
 
+from mini_agent.agent.completion import CompletionCheck
 from mini_agent.agent.events import AgentEvents
+from mini_agent.agent.todo import TodoItem, TodoStatus
 from mini_agent.changes.manager import FileChange
 from mini_agent.execution.schemas import ExecutionPlan, ExecutionResult, pytest_summary
 from mini_agent.llm.usage import SessionUsage
@@ -672,6 +674,32 @@ class TurnDisplay(AgentEvents):
                 "  └─ 执行成功",
                 style="green",
             )
+
+    def on_todo_progress(
+        self, items: tuple[TodoItem, ...], check: CompletionCheck,
+    ) -> None:
+        done = len(items) - len(check.pending) - len(check.blocked)
+        self.console.print(
+            f"  任务进度 {done}/{len(items)} · 待处理 {len(check.pending)} · 已阻塞 {len(check.blocked)}",
+            style="green" if check.satisfied else "cyan",
+        )
+        labels = {
+            TodoStatus.PENDING: "待处理",
+            TodoStatus.IN_PROGRESS: "进行中",
+            TodoStatus.COMPLETED: "已勾选",
+            TodoStatus.BLOCKED: "已阻塞",
+        }
+        visible = items if self.verbose else items[:5]
+        for item in visible:
+            self.console.print(Text(f"    #{item.id} {labels[item.status]}  {_brief(item.content)}"))
+        if len(items) > len(visible):
+            self.console.print(f"    另有 {len(items) - len(visible)} 项", style="dim")
+        issues = (*check.blocked, *check.pending)
+        for issue in issues if self.verbose else issues[:3]:
+            self.console.print(Text(f"    {_brief(issue)}", style="yellow"))
+
+    def on_completion_reminder(self) -> None:
+        self.console.print("  清单仍有待处理项，正在提醒模型核对。", style="yellow")
 
     def print_summary(self) -> None:
         """展示整轮任务的最终统计。"""

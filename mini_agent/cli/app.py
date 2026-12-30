@@ -170,7 +170,16 @@ def run_cli(
             )
 
         except KeyboardInterrupt:
-            error = "已停止本轮任务"
+            # 主循环已补齐当前批次。未收齐的流式回答从未加入 messages。
+            messages.append({
+                "role": "assistant",
+                "content": (
+                    "用户按 Ctrl+C 中断了本轮任务。已执行的操作不会自动回滚。"
+                    "继续前请核对实际状态，勿自动重放工具。"
+                ),
+            })
+            history = messages
+            error = "已中断本轮任务，历史已保留。已执行的操作不会自动回滚。"
             error_style = "yellow"
 
         except MaxStepsExceededError as exc:

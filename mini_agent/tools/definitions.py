@@ -10,6 +10,11 @@ from mini_agent.tools.read_file import ReadFileTool
 from mini_agent.tools.registry import ToolRegistry
 from mini_agent.tools.run_tests import RunTestsTool
 from mini_agent.tools.write_file import WriteFileTool
+from mini_agent.tools.todo import (
+    TodoCreateTool,
+    TodoListTool,
+    TodoUpdateTool,
+)
 
 
 # 集中注册允许模型调用的工具类。
@@ -21,6 +26,9 @@ TOOL_REGISTRY: Final = ToolRegistry(
     WriteFileTool,
     EditFileTool,
     RunTestsTool,
+    TodoCreateTool,
+    TodoUpdateTool,
+    TodoListTool,
 )
 
 

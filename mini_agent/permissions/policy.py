@@ -71,6 +71,19 @@ def evaluate_permission(
 ) -> PermissionResult:
     """根据工具请求和工作区做出权限决策。"""
 
+    # Todo 只操作当前任务的内存状态，不接受文件路径。
+    if request.action == Action.TODO:
+        if request.path is not None:
+            return PermissionResult(
+                decision=Decision.DENY,
+                reason="任务管理操作不能指定文件路径。",
+            )
+
+        return PermissionResult(
+            decision=Decision.ALLOW,
+            reason="允许管理当前任务清单。",
+        )
+
     if request.action == Action.EXECUTE:
         if request.path != ".":
             return PermissionResult(Decision.DENY, "测试只能在工作区根目录执行。")

@@ -1,5 +1,7 @@
 from pathlib import Path
 
+from mini_agent.agent.completion import CompletionCheck
+from mini_agent.agent.todo import TodoItem
 from mini_agent.changes.manager import FileChange
 from mini_agent.execution.schemas import ExecutionPlan, ExecutionResult
 from mini_agent.permissions.schemas import (
@@ -20,6 +22,14 @@ class AgentEvents:
 
     def on_step_finished(self, finish_reason: str) -> None:
         pass
+
+    def on_todo_progress(
+        self, items: tuple[TodoItem, ...], check: CompletionCheck,
+    ) -> None:
+        """收到一批工具调用后的任务快照。"""
+
+    def on_completion_reminder(self) -> None:
+        """发现遗漏且还有执行预算，准备提醒模型。"""
 
     def confirm_execution(self, plan: ExecutionPlan) -> bool:
         """只批准展示的这一次执行，无交互时默认拒绝。"""

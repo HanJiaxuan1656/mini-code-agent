@@ -6,6 +6,7 @@ from openai.types.chat import ChatCompletionToolMessageParam
 
 from mini_agent.agent.events import AgentEvents
 from mini_agent.agent.hooks import ToolHooks, ToolOutcome
+from mini_agent.agent.state import TurnState
 from mini_agent.changes.manager import ChangeManager
 from mini_agent.execution.schemas import ExecutionPlan, Executor, build_test_plan
 from mini_agent.llm.schemas import ToolCall
@@ -122,7 +123,11 @@ def _authorize_test_run(
     *,
     workspace: Path,
     events: AgentEvents,
+    state: TurnState | None,
 ) -> ExecutionPlan:
+    if state is not None and state.verification.test_declined:
+        raise ToolPermissionError("本轮未获测试执行授权，请勿重复请求。")
+
     result = evaluate_permission(request, workspace=workspace)
     if result.decision != Decision.ASK or result.target is None:
         raise ToolPermissionError(result.reason)
@@ -134,6 +139,8 @@ def _authorize_test_run(
         raise ToolPermissionError("无法核对测试工作区。") from exc
 
     if events.confirm_execution(plan) is not True:
+        if state is not None:
+            state.verification.test_declined = True
         raise ToolPermissionError("未获本次执行授权，未运行测试。")
 
     # 等待审批期间，路径可能被重定向，或同名目录被另一个目录替换。
@@ -152,6 +159,7 @@ async def execute_tool_call(
     workspace: Path,
     events: AgentEvents | None = None,
     hooks: ToolHooks | None = None,
+    state: TurnState | None = None,
     changes: ChangeManager | None = None,
     permissions: PermissionManager | None = None,
     executor: Executor | None = None,
@@ -191,7 +199,9 @@ async def execute_tool_call(
         if request.action == Action.EXECUTE:
             if not isinstance(tool, RunTestsTool) or executor is None:
                 raise ToolPermissionError("未启用该执行工具。")
-            plan = _authorize_test_run(request, workspace=workspace, events=events)
+            plan = _authorize_test_run(
+                request, workspace=workspace, events=events, state=state,
+            )
             target = plan.cwd
 
         # 写入操作先检查目标和读取权限，生成 Diff 后再确认写入。
@@ -229,6 +239,7 @@ async def execute_tool_call(
             workspace=workspace,
             target=target,
             events=events,
+            state=state,
             changes=changes,
             permissions=permissions,
             test_plan=plan,

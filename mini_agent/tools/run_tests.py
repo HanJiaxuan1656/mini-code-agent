@@ -26,6 +26,10 @@ class RunTestsTool(Tool):
             raise ToolPermissionError("缺少已审批的测试计划。")
 
         result = await context.executor.run(plan)
+        # 根据实际退出码和超时状态记录结果，不解析日志文本。
+        if context.state is not None:
+            context.state.verification.record_test(result)
+
         context.events.on_execution_finished(result)
 
         # 断言失败是模型定位问题的证据，同样需要返回退出码和两路输出。

@@ -88,6 +88,140 @@ def repair_step(call_id, name, **arguments):
     return [StreamFinished("tool_calls", tool_calls=(call,))]
 
 
+def todo_step(requirement="none"):
+    return repair_step("create", "todo_create", items=[{
+        "content": "检查运费", "completion_criteria": "核对结果", "verification": requirement,
+    }])
+
+
+def update_step(status, **extra):
+    return repair_step(status, "todo_update", updates=[dict(id=1, status=status, **extra)])
+
+
+def test_stale_evidence_requires_real_retest_before_final_answer(tmp_path):
+    (tmp_path / "fee.py").write_bytes(b"rate = 10\n")
+    (tmp_path / "test_fee.py").write_bytes(
+        b"from fee import rate\n\ndef test_fee():\n    assert rate > 0\n"
+    )
+    client = ScriptedClient(
+        todo_step("change_and_tests"), update_step("in_progress"),
+        repair_step("old", "run_tests"),
+        repair_step("write", "write_file", path="fee.py", content="rate = 8"),
+        update_step("completed"), [TextDelta("提前宣布完成"), STOP],
+        repair_step("fresh", "run_tests"), [TextDelta("已复测"), STOP],
+    )
+    events = Mock(spec=AgentEvents)
+    events.confirm_file_change.return_value = True
+    events.confirm_execution.return_value = True
+    messages = [{"role": "user", "content": "修改并验证运费"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events,
+                          changes=ChangeManager(tmp_path), max_steps=8))
+
+    assert (tmp_path / "fee.py").read_bytes() == b"rate = 8"
+    assert "最新版本尚未验证" in client.requests[6][0][0]["content"]
+    assert "提前宣布" not in repr(messages)
+    assert [m["role"] for m in messages] == ["user"] + ["assistant", "tool"] * 6 + ["assistant"]
+    assert messages[-2]["tool_call_id"] == "fresh" and "1 passed" in messages[-2]["content"]
+    events.on_text.assert_called_once_with("已复测")
+    events.on_completion_reminder.assert_called_once_with()
+    assert events.on_todo_progress.call_args.args[1].satisfied
+
+
+@pytest.mark.parametrize("budget,requests", [(2, 2), (3, 2), (4, 3)])
+def test_todo_reminder_bounded_by_budget(tmp_path, budget, requests):
+    premature = [TextDelta("虚假完成"), STOP]
+    client = ScriptedClient(todo_step(), premature, premature)
+    events = Mock(spec=AgentEvents)
+    messages = [{"role": "user", "content": "分析"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events, max_steps=budget))
+    assert len(client.requests) == requests
+    assert events.on_completion_reminder.call_count == requests - 2
+    assert "虚假完成" not in repr(messages) and "尚未开始" in messages[-1]["content"]
+    events.on_text.assert_called_once_with(messages[-1]["content"])
+
+
+def test_test_denial_blocks_reprompt_until_next_turn(tmp_path):
+    client = ScriptedClient(
+        todo_step("tests"), update_step("in_progress"),
+        repair_step("declined", "run_tests"), repair_step("again", "run_tests"),
+        update_step("completed"), [TextDelta("不应显示"), STOP],
+        repair_step("list", "todo_list"), repair_step("new", "run_tests"),
+        [TextDelta("新一轮"), STOP],
+    )
+    events = Mock(spec=AgentEvents)
+    events.confirm_execution.side_effect = [False, False]
+    messages = [{"role": "user", "content": "验证运费"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events))
+    events.confirm_execution.assert_called_once()
+    events.on_completion_reminder.assert_not_called()
+    assert "未获测试执行授权" in messages[-1]["content"] and "不应显示" not in repr(messages)
+    assert "重复请求" in client.requests[4][0][-1]["content"]
+    messages.append({"role": "user", "content": "现在再试一次"})
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events))
+    assert events.confirm_execution.call_count == 2
+    assert client.requests[7][0][-1]["content"] == "[]"
+
+
+def test_cli_shows_blocked_todo_instead_of_premature_text(tmp_path, monkeypatch, capsys):
+    client = ScriptedClient(
+        todo_step(), update_step("in_progress"),
+        update_step("blocked", blocked_reason="缺少配置"),
+        [TextDelta("已经全部"), TextDelta("成功"), STOP],
+    )
+    inputs = iter(["检查运费", "/exit"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(inputs))
+    with asyncio.Runner() as runner:
+        run_cli(runner, client, workspace=tmp_path)
+    text = capsys.readouterr().out
+    assert "任务进度 0/1" in text and "缺少配置" in text
+    assert "已经全部" not in text and "尚未全部完成" in text
+    assert len(client.requests) == 4
+
+
+def test_todo_reminder_keeps_other_blockers_and_drops_draft(tmp_path):
+    create = repair_step("create", "todo_create", items=[
+        {"content": "检查配置", "completion_criteria": "获取配置"},
+        {"content": "读文档", "completion_criteria": "确认版本"},
+    ])
+    switch = repair_step("switch", "todo_update", updates=[
+        {"id": 1, "status": "blocked", "blocked_reason": "等待授权"},
+        {"id": 2, "status": "in_progress"},
+    ])
+    client = ScriptedClient(
+        create, update_step("in_progress"), switch, [TextDelta("提前结束"), STOP],
+        repair_step("finish", "todo_update", updates=[{"id": 2, "status": "completed"}]),
+        [TextDelta("全部完成了"), STOP],
+    )
+    events = Mock(spec=AgentEvents)
+    messages = [{"role": "user", "content": "检查配置和文档"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events))
+    prompt = client.requests[4][0][0]
+    assert prompt["role"] == "system" and "任务 2" in prompt["content"]
+    assert "等待授权" not in prompt["content"]
+    assert "等待授权" in messages[-1]["content"] and "已阻塞" in messages[-1]["content"]
+    assert "提前结束" not in repr(messages) and "全部完成了" not in repr(messages)
+    events.on_completion_reminder.assert_called_once_with()
+
+
+def test_rejected_write_cannot_satisfy_change_and_tests(tmp_path):
+    (tmp_path / "test_ok.py").write_bytes(b"def test_ok():\n    assert True\n")
+    client = ScriptedClient(
+        todo_step("change_and_tests"), update_step("in_progress"),
+        repair_step("write", "write_file", path="fee.py", content="rate = 8"),
+        repair_step("test", "run_tests"), update_step("completed"),
+        [TextDelta("完成"), STOP],
+    )
+    events = Mock(spec=AgentEvents)
+    events.confirm_file_change.return_value = False
+    events.confirm_execution.return_value = True
+    messages = [{"role": "user", "content": "修改并验证运费"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events,
+                          changes=ChangeManager(tmp_path), max_steps=6))
+    assert not (tmp_path / "fee.py").exists()
+    assert "1 passed" in client.requests[4][0][-1]["content"]
+    assert "尚无成功修改记录" in messages[-1]["content"]
+
+
 def test_repair_after_incomplete_fix(tmp_path):
     """预设两次修复，实际执行三次 pytest，核对每次决策前能看到的证据。"""
     source = tmp_path / "shipping.py"
@@ -327,7 +461,8 @@ def test_last_step_stops_before_executing_another_tool(tmp_path, monkeypatch):
     executed = []
 
     async def record_call(
-        call, *, workspace, events=None, hooks=None, changes=None, permissions=None, executor=None,
+        call, *, workspace, events=None, hooks=None, state=None,
+        changes=None, permissions=None, executor=None,
     ):
         executed.append(call.id)
         return {"role": "tool", "tool_call_id": call.id, "content": "已读"}
