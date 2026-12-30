@@ -5,6 +5,7 @@ from pathlib import Path
 from openai.types.chat import ChatCompletionToolMessageParam
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.agent.hooks import ToolHooks, ToolOutcome
 from mini_agent.changes.manager import ChangeManager
 from mini_agent.execution.schemas import ExecutionPlan, Executor, build_test_plan
 from mini_agent.llm.schemas import ToolCall
@@ -150,6 +151,7 @@ async def execute_tool_call(
     *,
     workspace: Path,
     events: AgentEvents | None = None,
+    hooks: ToolHooks | None = None,
     changes: ChangeManager | None = None,
     permissions: PermissionManager | None = None,
     executor: Executor | None = None,
@@ -164,6 +166,11 @@ async def execute_tool_call(
     if permissions is None:
         permissions = PermissionManager()
 
+    if hooks is None:
+        hooks = ToolHooks()
+
+    # 参数错误和提前拒绝也会产生结果，但不会发出开始通知。
+    started = False
     try:
         # 第一步：查找工具、解析 JSON、校验参数，
         # 最终得到保存了本次调用参数的工具实例。
@@ -175,6 +182,9 @@ async def execute_tool_call(
         # 第二步：由具体工具描述自己希望执行的操作。
         # 执行器不需要根据工具名称分别编写判断逻辑。
         request = tool.permission_request()
+
+        # 第三步：任务限制只能收紧权限，通过后仍要走原有审批流程。
+        hooks.check(request.action)
 
         plan = None
         write_target_existed = None
@@ -206,11 +216,12 @@ async def execute_tool_call(
                 permissions=permissions,
             )
 
-        # 第四步：只有获得授权后，才通知 CLI 工具即将执行。
+        # 第四步：初步检查通过后通知 CLI。文件写入仍需在工具内确认 Diff。
         events.on_tool_started(
             call.name,
             tool.summary(),
         )
+        started = True
 
         # 第五步：为本次工具调用创建独立的运行时上下文。
         # 运行时上下文由程序构造，不允许模型通过工具参数指定。
@@ -230,26 +241,25 @@ async def execute_tool_call(
         content = await output if isawaitable(output) else output
 
     except ToolError as exc:
-        # 参数错误、权限错误和工具执行错误都属于 ToolError。
-        # 它们只导致当前工具调用失败，不中断同批其他调用。
+        # 可预期的工具错误只影响当前调用。
         error = str(exc)
-
-        events.on_tool_finished(
-            call.name,
-            error,
-        )
-
-        # 权限拒绝也需要返回给模型，
-        # 模型可以根据失败原因调整后续操作。
+        error_type = type(exc).__name__
         content = f"工具执行失败：{error}"
 
     else:
-        # 参数校验、权限检查和实际执行全部成功后，
-        # 才向 CLI 报告工具执行成功。
-        events.on_tool_finished(
-            call.name,
-            None,
+        error = None
+        error_type = None
+
+    # 一次调用只发一次结束通知。后置 Hook 只收到摘要，不含工具正文。
+    events.on_tool_finished(call.name, error)
+    hooks.notify(
+        ToolOutcome(
+            call_id=call.id,
+            name=call.name,
+            started=started,
+            error_type=error_type,
         )
+    )
 
     # 无论成功还是失败，都必须保留原始调用 ID。
     # 模型通过 tool_call_id 将结果与请求对应起来。

@@ -3,6 +3,8 @@ from pathlib import Path
 
 from openai.types.chat import ChatCompletionMessageParam
 
+from mini_agent.agent.events import AgentEvents
+from mini_agent.agent.hooks import ToolHooks
 from mini_agent.agent.messages import build_assistant_message
 from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.llm.client import LLMClient
@@ -12,7 +14,6 @@ from mini_agent.llm.schemas import (
     StreamFinished,
     TextDelta,
 )
-from mini_agent.agent.events import AgentEvents
 from mini_agent.tools.definitions import TOOL_DEFINITIONS
 from mini_agent.changes.manager import ChangeManager
 from mini_agent.execution.local import LocalExecutor
@@ -72,6 +73,7 @@ async def run_agent(
     *,
     workspace: Path | None,
     events: AgentEvents | None = None,
+    hooks: ToolHooks | None = None,
     changes: ChangeManager | None = None,
     permissions: PermissionManager | None = None,
     executor: Executor | None = None,
@@ -124,11 +126,12 @@ async def run_agent(
         messages.append(build_assistant_message(result))
 
         for call in result.tool_calls:
-            # 执行器负责执行工具并报告工具事件。
+            # 本轮各步和同批调用共用调用方提供的 Hook。
             tool_message = await execute_tool_call(
                 call,
                 workspace=workspace,
                 events=events,
+                hooks=hooks,
                 changes=changes,
                 permissions=permissions,
                 executor=executor,
