@@ -4,7 +4,7 @@ from typing import ClassVar
 
 from pydantic import BaseModel, ConfigDict
 
-from mini_agent.permissions.schemas import PermissionRequest
+from mini_agent.permissions.schemas import Action, PermissionRequest
 from mini_agent.tools.context import ToolContext
 
 
@@ -24,6 +24,8 @@ class Tool(BaseModel, ABC):
     # ClassVar 将它们标为类属性，Pydantic 生成参数 Schema 时会跳过这两个属性。
     tool_name: ClassVar[str]
     description: ClassVar[str]
+    # 复合工具还会执行的操作，交给前置 Hook 检查，不对模型暴露。
+    additional_actions: ClassVar[tuple[Action, ...]] = ()
 
     def summary(self) -> str:
         """返回适合在终端展示的参数摘要。"""

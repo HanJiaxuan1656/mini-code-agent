@@ -12,8 +12,10 @@ from mini_agent.agent.hooks import ToolHooks, ToolOutcome, read_only
 from mini_agent.changes.manager import ChangeManager
 from mini_agent.permissions.schemas import ReadScope
 from mini_agent.agent.loop import MaxStepsExceededError, run_agent
+from mini_agent.agent.messages import WORKSPACE_INSTRUCTIONS
 from mini_agent.cli.app import run_cli
 from mini_agent.cli.display import TurnDisplay
+from mini_agent.execution.schemas import ExecutionResult
 from mini_agent.llm.exceptions import IncompleteResponseError
 from mini_agent.llm.schemas import StreamFinished, TextDelta, TokenUsage, ToolCall
 from mini_agent.llm.usage import SessionUsage
@@ -75,6 +77,9 @@ def test_real_pytest_result_reaches_next_request(tmp_path, expected, code):
     assert test["tool_call_id"] == "test" and read["tool_call_id"] == "read"
     assert f"退出码 {code}" in test["content"] and "工具执行失败" not in test["content"]
     assert ("1 passed" if code == 0 else "FAILED test_math.py::test_add") in test["content"]
+    assert ("当前版本测试未通过" in messages[-1]["content"]) == (code == 1)
+    assert messages[-1]["content"].endswith("已收到")
+    assert len(client.requests) == 2
     events.confirm_execution.assert_called_once()
     # 断言失败也能正常返回诊断结果。
     assert outcomes == [
@@ -98,6 +103,56 @@ def update_step(status, **extra):
     return repair_step(status, "todo_update", updates=[dict(id=1, status=status, **extra)])
 
 
+def test_optional_failed_test_warns_once_and_preserves_analysis(tmp_path):
+    client = ScriptedClient(
+        todo_step("none"), update_step("in_progress"),
+        repair_step("fail", "run_tests"), update_step("completed"),
+        [TextDelta("复现了失败，"), TextDelta("临界值判断有误。"), STOP],
+    )
+    events, executor = Mock(spec=AgentEvents), AsyncMock()
+    events.confirm_execution.return_value = True
+    executor.run.return_value = ExecutionResult(1, "不可信测试输出", "", False, 0.1)
+    messages = [{"role": "user", "content": "只分析失败原因，不要改代码"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events, executor=executor))
+
+    prompts = [request[0]["content"] for request, _ in client.requests]
+    assert len(prompts) == 5
+    assert "核对用户原始需求" in prompts[3] and "不可信测试输出" not in prompts[3]
+    assert prompts[4] == WORKSPACE_INSTRUCTIONS
+    assert "核对用户原始需求" not in repr(messages)
+    assert messages[-1]["content"].startswith("验证提醒：当前版本测试未通过")
+    assert messages[-1]["content"].endswith("复现了失败，临界值判断有误。")
+    events.on_text.assert_called_once_with(messages[-1]["content"])
+    events.on_completion_reminder.assert_not_called()
+    events.confirm_execution.assert_called_once()
+    executor.run.assert_awaited_once()
+
+
+def test_verification_warning_clears_after_retest(tmp_path):
+    client = ScriptedClient(
+        todo_step("none"), update_step("in_progress"), update_step("completed"),
+        repair_step("fail", "run_tests"),
+        repair_step("add", "todo_create", items=[{
+            "content": "补充验证", "completion_criteria": "测试通过", "verification": "tests",
+        }]),
+        repair_step("begin", "todo_update", updates=[{"id": 2, "status": "in_progress"}]),
+        repair_step("pass", "run_tests"),
+        repair_step("done", "todo_update", updates=[{"id": 2, "status": "completed"}]),
+        [TextDelta("复测通过"), STOP],
+    )
+    events, executor = Mock(spec=AgentEvents), AsyncMock()
+    events.confirm_execution.return_value = True
+    executor.run.side_effect = [
+        ExecutionResult(1, "", "", False, 0.1), ExecutionResult(0, "", "", False, 0.1),
+    ]
+    messages = [{"role": "user", "content": "请确认测试通过"}]
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events, executor=executor))
+    assert "核对用户原始需求" in client.requests[4][0][0]["content"]
+    assert messages[-1]["content"] == "复测通过"
+    assert events.on_todo_progress.call_args.args[1].outcome == "全部完成"
+    assert executor.run.await_count == 2
+
+
 def test_stale_evidence_requires_real_retest_before_final_answer(tmp_path):
     (tmp_path / "fee.py").write_bytes(b"rate = 10\n")
     (tmp_path / "test_fee.py").write_bytes(
@@ -119,6 +174,7 @@ def test_stale_evidence_requires_real_retest_before_final_answer(tmp_path):
 
     assert (tmp_path / "fee.py").read_bytes() == b"rate = 8"
     assert "最新版本尚未验证" in client.requests[6][0][0]["content"]
+    assert client.requests[7][0][0] == {"role": "system", "content": WORKSPACE_INSTRUCTIONS}
     assert "提前宣布" not in repr(messages)
     assert [m["role"] for m in messages] == ["user"] + ["assistant", "tool"] * 6 + ["assistant"]
     assert messages[-2]["tool_call_id"] == "fresh" and "1 passed" in messages[-2]["content"]
@@ -174,14 +230,14 @@ def test_cli_shows_blocked_todo_instead_of_premature_text(tmp_path, monkeypatch,
         run_cli(runner, client, workspace=tmp_path)
     text = capsys.readouterr().out
     assert "任务进度 0/1" in text and "缺少配置" in text
-    assert "已经全部" not in text and "尚未全部完成" in text
+    assert "已经全部" not in text and "尚未完成" in text
     assert len(client.requests) == 4
 
 
 def test_todo_reminder_keeps_other_blockers_and_drops_draft(tmp_path):
     create = repair_step("create", "todo_create", items=[
-        {"content": "检查配置", "completion_criteria": "获取配置"},
-        {"content": "读文档", "completion_criteria": "确认版本"},
+        {"content": "检查配置", "completion_criteria": "获取配置", "verification": "none"},
+        {"content": "读文档", "completion_criteria": "确认版本", "verification": "none"},
     ])
     switch = repair_step("switch", "todo_update", updates=[
         {"id": 1, "status": "blocked", "blocked_reason": "等待授权"},
@@ -199,6 +255,7 @@ def test_todo_reminder_keeps_other_blockers_and_drops_draft(tmp_path):
     assert prompt["role"] == "system" and "任务 2" in prompt["content"]
     assert "等待授权" not in prompt["content"]
     assert "等待授权" in messages[-1]["content"] and "已阻塞" in messages[-1]["content"]
+    assert "部分完成" in messages[-1]["content"]
     assert "提前结束" not in repr(messages) and "全部完成了" not in repr(messages)
     events.on_completion_reminder.assert_called_once_with()
 
@@ -220,6 +277,36 @@ def test_rejected_write_cannot_satisfy_change_and_tests(tmp_path):
     assert not (tmp_path / "fee.py").exists()
     assert "1 passed" in client.requests[4][0][-1]["content"]
     assert "尚无成功修改记录" in messages[-1]["content"]
+
+
+def test_completed_edits_and_unavailable_cleanup_end_as_partial(tmp_path):
+    """预设模型错误宣称全部完成，已阻塞项必须反映在最终答复中。"""
+    (tmp_path / "README.md").write_bytes(b"one two")
+    client = ScriptedClient(
+        repair_step("create", "todo_create", items=[
+            {"content": "更新文档", "completion_criteria": "改两处", "verification": "none"},
+            {"content": "清理临时文件", "completion_criteria": "文件不存在", "verification": "none"},
+        ]),
+        repair_step("start", "todo_update", updates=[
+            {"id": 1, "status": "in_progress"},
+            {"id": 2, "status": "blocked", "blocked_reason": "缺少删除工具"},
+        ]),
+        repair_step("edit", "multi_edit", path="README.md", edits=[
+            {"old_string": "one", "new_string": "ONE"}, {"old_string": "two", "new_string": "TWO"},
+        ]),
+        update_step("completed"), [TextDelta("已删除文件，全部完成"), STOP],
+    )
+    messages = [{"role": "user", "content": "列计划、更新文档并删除临时文件"}]
+    events = Mock(spec=AgentEvents)
+    events.confirm_file_change.return_value = True
+    asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events,
+                          changes=ChangeManager(tmp_path)))
+    assert (tmp_path / "README.md").read_bytes() == b"ONE TWO"
+    assert "部分完成" in messages[-1]["content"] and "缺少删除工具" in messages[-1]["content"]
+    assert "已删除文件" not in repr(messages) and all(m["role"] != "system" for m in messages)
+    events.confirm_file_change.assert_called_once()
+    events.on_completion_reminder.assert_not_called()
+    events.on_text.assert_called_once_with(messages[-1]["content"])
 
 
 def test_repair_after_incomplete_fix(tmp_path):
@@ -305,8 +392,9 @@ def test_last_step_can_answer_with_file_content(tmp_path):
     messages = run_turn(client, tmp_path)
 
     assert len(client.requests) == 2
-    assert client.requests[0] == (messages[:1], TOOL_DEFINITIONS)
-    assert client.requests[1] == (messages[:3], TOOL_DEFINITIONS)
+    system = {"role": "system", "content": WORKSPACE_INSTRUCTIONS}
+    assert client.requests[0] == ([system, *messages[:1]], TOOL_DEFINITIONS)
+    assert client.requests[1] == ([system, *messages[:3]], TOOL_DEFINITIONS)
     assert [m["role"] for m in messages] == ["user", "assistant", "tool", "assistant"]
     assert messages[1]["tool_calls"][0]["id"] == "call_1"
     assert messages[2] == {"role": "tool", "tool_call_id": "call_1", "content": "蓝色"}
@@ -364,7 +452,8 @@ def test_multiple_tool_calls_and_error_recovery(tmp_path):
 
     # 对比每次请求的快照，确认同批的两个结果都在第二次请求之前写入。
     assert len(client.requests) == 3
-    second_request, _ = client.requests[1]
+    system, *second_request = client.requests[1][0]
+    assert system["role"] == "system"
     assert [m["role"] for m in second_request] == ["user", "assistant", "tool", "tool"]
     assert [c["id"] for c in second_request[1]["tool_calls"]] == ["c1", "c2"]
     assert second_request[2]["tool_call_id"] == "c1"
@@ -374,7 +463,8 @@ def test_multiple_tool_calls_and_error_recovery(tmp_path):
     }
 
     # 已有的失败记录仍然保留，修正后的调用和结果追加在后面。
-    third_request, _ = client.requests[2]
+    assert client.requests[2][0][0] == system
+    third_request = client.requests[2][0][1:]
     assert third_request[:4] == second_request
     assert third_request[4]["role"] == "assistant"
     assert [c["id"] for c in third_request[4]["tool_calls"]] == ["c3"]
@@ -397,7 +487,7 @@ def test_denied_read_does_not_interrupt_batch(tmp_path):
     events = Mock(spec=AgentEvents)
     asyncio.run(run_agent(client, messages, workspace=tmp_path, events=events))
 
-    denied, allowed = client.requests[1][0][2:]
+    denied, allowed = client.requests[1][0][-2:]
     assert denied["role"] == "tool" and denied["tool_call_id"] == "private"
     assert "禁止访问敏感文件" in denied["content"]
     assert allowed == {"role": "tool", "tool_call_id": "public", "content": "公开说明"}
@@ -514,9 +604,10 @@ def test_cli_keeps_paired_history_on_step_limit(tmp_path, monkeypatch, max_steps
     assert notice["role"] == "assistant" and "tool_calls" not in notice
     assert notice["content"] == "已达到最大步数限制，本轮任务中止，任务尚未完成。"
     assert "准备验证" not in notice["content"]
-    assert [m["content"] for m in before_limit[:3]] == ["第一轮", "你好", "修改并验证"]
+    assert before_limit[0]["role"] == "system"
+    assert [m["content"] for m in before_limit[1:4]] == ["第一轮", "你好", "修改并验证"]
     if max_steps == 2:
-        batch, read, write = before_limit[3:]
+        batch, read, write = before_limit[4:]
         assert [c["id"] for c in batch["tool_calls"]] == ["read", "write"]
         assert read["tool_call_id"] == "read" and read["content"] == "old"
         assert write["tool_call_id"] == "write" and "已成功修改" in write["content"]
@@ -529,7 +620,7 @@ def test_without_workspace_rejects_unexpected_tool_call():
     client = ScriptedClient([READ_NOTE])
     with pytest.raises(IncompleteResponseError, match="工作区"):
         run_turn(client, None)
-    assert client.requests[0][1] is None
+    assert client.requests[0] == ([{"role": "user", "content": "读取 note.md"}], None)
 
 
 def test_cli_discards_incomplete_turn_and_keeps_previous_history(tmp_path, monkeypatch):
@@ -546,6 +637,7 @@ def test_cli_discards_incomplete_turn_and_keeps_previous_history(tmp_path, monke
 
     assert client.requests[2][0][-1]["role"] == "tool"
     assert client.requests[3][0] == [
+        {"role": "system", "content": WORKSPACE_INSTRUCTIONS},
         {"role": "user", "content": "第一轮"},
         {"role": "assistant", "content": "你好"},
         {"role": "user", "content": "继续"},

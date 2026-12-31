@@ -57,6 +57,8 @@ class TodoItem:
 ALLOWED_TRANSITIONS = {
     TodoStatus.PENDING: {
         TodoStatus.IN_PROGRESS,
+        # 规划时已知缺少能力或授权，无需先假装开始执行。
+        TodoStatus.BLOCKED,
     },
     TodoStatus.IN_PROGRESS: {
         TodoStatus.COMPLETED,
@@ -67,6 +69,8 @@ ALLOWED_TRANSITIONS = {
     },
     TodoStatus.COMPLETED: {
         TodoStatus.IN_PROGRESS,
+        # 最终核对发现尚有无法处理的部分，允许直接纠正之前的勾选。
+        TodoStatus.BLOCKED,
     },
 }
 

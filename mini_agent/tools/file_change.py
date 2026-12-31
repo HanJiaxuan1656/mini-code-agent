@@ -102,4 +102,7 @@ class FileChangeTool(Tool):
 
         operation = "修改" if change.before.existed else "创建"
 
-        return f"已成功{operation}文件：{self.path}"
+        result = f"已成功{operation}文件：{self.path}"
+        if not change.after.content:
+            result += "\n文件仍然存在。清空不是删除；若目标是删除，请报告阻塞。"
+        return result

@@ -157,7 +157,7 @@ def test_pasted_task_is_one_request_and_cannot_answer_writes(terminal, tmp_path,
     client = SimpleNamespace(usage=SessionUsage(), config=SimpleNamespace(model="offline"), chat_stream=stream)
     with asyncio.Runner() as runner:
         assert run_cli(runner, client, workspace=tmp_path) == 0
-    assert len(requests) == 3 and requests[0][0]["content"] == text
+    assert len(requests) == 3 and requests[0][-1] == {"role": "user", "content": text}
     assert "未授权" in requests[1][-2]["content"] and "成功" in requests[1][-1]["content"]
     assert requests[2][-1] == {"role": "user", "content": "/undo"}
     assert not (tmp_path / "a.py").exists() and (tmp_path / "b.py").read_text() == "b"

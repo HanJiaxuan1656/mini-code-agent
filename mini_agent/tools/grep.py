@@ -5,6 +5,7 @@ from typing import ClassVar
 
 from pydantic import Field
 
+from mini_agent.permissions.manager import PermissionManager
 from mini_agent.permissions.policy import evaluate_permission
 from mini_agent.permissions.schemas import (
     Action,
@@ -56,9 +57,10 @@ class GrepTool(Tool):
     """在工作区内搜索包含指定字符串的文本行。"""
 
     tool_name: ClassVar[str] = "grep"
+    additional_actions: ClassVar[tuple[Action, ...]] = (Action.READ,)
 
     description: ClassVar[str] = (
-        "递归搜索文本文件中包含指定字符串的行。"
+        "搜索单个文本文件或递归搜索目录，返回包含指定字符串的行。"
         "返回文件路径、行号和匹配内容。"
         "支持忽略大小写，当前不支持正则表达式。"
     )
@@ -72,7 +74,7 @@ class GrepTool(Tool):
     path: str = Field(
         default=".",
         min_length=1,
-        description="相对于工作区的搜索起始目录。",
+        description="相对于工作区的文件或目录路径，默认搜索整个工作区。",
     )
 
     ignore_case: bool = Field(
@@ -84,7 +86,7 @@ class GrepTool(Tool):
         return f"{self.pattern!r}, path={self.path}"
 
     def permission_request(self) -> PermissionRequest:
-        # 初始授权只申请目录浏览，文件内容在遍历时逐个检查。
+        # LIST 只授权检查目标类型，读取正文前仍须独立申请 READ。
         return PermissionRequest(
             action=Action.LIST,
             path=self.path,
@@ -96,6 +98,7 @@ class GrepTool(Tool):
         path: Path,
         target: Path,
         stats: GrepStats,
+        skip_errors: bool = True,
     ) -> Iterator[str]:
         """在一个已经获准读取的文件中查找匹配行。"""
 
@@ -143,7 +146,9 @@ class GrepTool(Tool):
                 yield f"{path.as_posix()}:{number}: {text}"
 
         except ToolError:
-            # 文件过大、编码异常或访问失败时继续搜索其他文件。
+            # 目录搜索可跳过坏文件，明确指定的单文件不能误报为“没有匹配项”。
+            if not skip_errors:
+                raise
             stats.skipped += 1
 
     def _search(
@@ -156,7 +161,24 @@ class GrepTool(Tool):
         start = context.target
 
         if start is None:
-            raise ToolPermissionError("缺少经过授权的搜索目录。")
+            raise ToolPermissionError("缺少经过授权的搜索目标。")
+
+        if start.is_file():
+            # 保留原始路径检查别名，并复用 read_file 的单次、任务和会话授权。
+            permissions = context.permissions or PermissionManager()
+            target = permissions.authorize(
+                PermissionRequest(Action.READ, self.path), workspace=context.workspace,
+                confirm=context.events.confirm_permission,
+            )
+            if target != start:
+                raise ToolPermissionError("搜索目标已发生变化，请重新请求。")
+            yield from self._search_file(
+                path=Path(self.path), target=start, stats=stats, skip_errors=False,
+            )
+            return
+
+        if not start.is_dir():
+            raise ToolInputError("搜索目标不存在或不是普通文件或目录。")
 
         pending: list[PendingRead] = []
 

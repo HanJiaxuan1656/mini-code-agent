@@ -9,10 +9,13 @@ import pytest
 from rich.console import Console
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.agent.hooks import ToolHooks
 from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.cli.display import TurnDisplay
 from mini_agent.llm.schemas import ToolCall
 from mini_agent.llm.usage import SessionUsage
+from mini_agent.permissions.manager import PermissionManager
+from mini_agent.permissions.schemas import Action, ReadScope
 from mini_agent.tools import grep, traversal
 from mini_agent.tools.read_file import MAX_READ_CHARS
 
@@ -76,6 +79,46 @@ def test_grep_literal_case_and_invalid_encoding(tmp_path):
     assert "src.py:2: A.B" in output and "axb" not in output
     assert "跳过 1" in output
     assert "没有匹配项" in invoke(tmp_path, "grep", pattern="a.b")
+
+
+def test_grep_single_file_matches_only_that_path_and_obeys_limits(tmp_path, monkeypatch):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/README.md").write_bytes(b"intro\nStats -q\nstats -m\n")
+    (tmp_path / "other.md").write_bytes(b"stats")
+    monkeypatch.setattr(traversal, "MAX_RESULTS", 1)
+    output = invoke(tmp_path, "grep", path="docs/README.md", pattern="stats", ignore_case=True)
+    assert "docs/README.md:2: Stats -q" in output and "限制" in output
+    assert "other.md" not in output and "stats -m" not in output and "搜索 1 个文件" in output
+
+
+def test_grep_single_file_reuses_read_grant_but_never_list_only_hook(tmp_path):
+    (tmp_path / "config.yaml").write_bytes(b"value: 42")
+    permissions, events = PermissionManager(), Mock(spec=AgentEvents)
+    events.confirm_permission.return_value = ReadScope.TASK
+    call = ToolCall("search", "grep", '{"path":"config.yaml","pattern":"value"}')
+    options = dict(workspace=tmp_path, events=events, permissions=permissions)
+    listing = ToolHooks(before=lambda action: action == Action.LIST)
+    assert "不允许" in asyncio.run(execute_tool_call(call, hooks=listing, **options))["content"]
+    events.confirm_permission.assert_not_called()
+    assert "value: 42" in asyncio.run(execute_tool_call(call, **options))["content"]
+    read = ToolCall("read", "read_file", '{"path":"config.yaml"}')
+    assert asyncio.run(execute_tool_call(read, **options))["content"] == "value: 42"
+    events.confirm_permission.assert_called_once()
+    events.confirm_batch_read.assert_not_called()
+    permissions.begin_task()
+    events.confirm_permission.return_value = None
+    assert "未授权" in asyncio.run(execute_tool_call(call, **options))["content"]
+
+
+@pytest.mark.parametrize("name,reason", [
+    (".env", "敏感文件"), ("../outside.py", "工作区以外"), ("not-found.md", "不存在"),
+    ("data.md", "UTF-8"),
+])
+def test_explicit_grep_errors_are_not_no_matches(tmp_path, name, reason):
+    (tmp_path / ".env").write_bytes(b"secret")
+    (tmp_path / "data.md").write_bytes(b"\xff")
+    result = invoke(tmp_path, "grep", path=name, pattern="secret")
+    assert "工具执行失败" in result and reason in result and "没有匹配项" not in result
 
 
 @pytest.mark.parametrize(("interactive", "answer", "allowed"), [

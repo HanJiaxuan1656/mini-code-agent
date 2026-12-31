@@ -9,6 +9,7 @@ import pytest
 from rich.console import Console
 
 from mini_agent.agent.events import AgentEvents
+from mini_agent.agent.state import TurnState
 from mini_agent.permissions.schemas import ReadScope
 from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.changes.manager import ChangeManager
@@ -32,6 +33,7 @@ def test_write_schemas_hide_runtime_state():
     for name, keys in [
         ("write_file", {"path", "content"}),
         ("edit_file", {"path", "old_string", "new_string"}),
+        ("multi_edit", {"path", "edits"}),
     ]:
         assert set(schemas[name]["properties"]) == set(schemas[name]["required"]) == keys
         assert schemas[name]["additionalProperties"] is False
@@ -110,6 +112,98 @@ def test_external_edit_during_approval_wins(tmp_path):
     events.confirm_file_change.side_effect = confirm
     assert "状态已发生变化" in invoke(tmp_path, events, content="new")
     assert path.read_bytes() == b"usr"
+
+
+def test_empty_write_explicitly_reports_file_still_exists(tmp_path):
+    path = tmp_path / "main.py"
+    path.write_bytes(b"old")
+    events = Mock(spec=AgentEvents)
+    events.confirm_file_change.return_value = True
+    result = invoke(tmp_path, events, content="")
+    assert "清空不是删除" in result and path.read_bytes() == b""
+
+
+@pytest.mark.parametrize("count", [0, 21])
+def test_multi_edit_validates_batch_size_before_approval(tmp_path, count):
+    events = Mock(spec=AgentEvents)
+    result = invoke(tmp_path, events, name="multi_edit", edits=[{"old_string": "a", "new_string": "b"}] * count)
+    assert "参数错误" in result
+    events.on_tool_started.assert_not_called()
+    events.confirm_file_change.assert_not_called()
+
+
+def test_multi_edit_sequential_single_diff_version_and_undo(tmp_path):
+    path = tmp_path / "config.yaml"
+    original = b"old: true\r\n"
+    path.write_bytes(original)
+    changes, state = ChangeManager(tmp_path), TurnState()
+    events = Mock(spec=AgentEvents)
+    events.confirm_permission.return_value = ReadScope.ONCE
+
+    def approve(change):
+        assert path.read_bytes() == original
+        assert "-old: true" in change.diff and "+new: true" in change.diff
+        assert "temporary" not in change.diff
+        return True
+
+    events.confirm_file_change.side_effect = approve
+    edits = [{"old_string": "old: true\n", "new_string": "temporary"},
+             {"old_string": "temporary", "new_string": "new: true\n"}]
+    call = ToolCall("batch", "multi_edit", json.dumps({"path": path.name, "edits": edits}))
+    result = asyncio.run(execute_tool_call(
+        call, workspace=tmp_path, events=events, changes=changes, state=state,
+    ))
+    assert "已成功修改" in result["content"] and result["tool_call_id"] == "batch"
+    assert path.read_bytes() == b"new: true\r\n" and state.verification.change_version == 1
+    events.confirm_permission.assert_called_once()
+    events.confirm_file_change.assert_called_once()
+    changes.undo()
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize("last,reason", [
+    ({"old_string": "x", "new_string": "y"}, "未找到"),
+    ({"old_string": "aa", "new_string": "b"}, "多处匹配"),
+    ({"old_string": "aaa", "new_string": "aaa"}, "不能相同"),
+    ({"old_string": "aaa", "new_string": "old"}, "没有变化"),
+    ({"old_string": "aaa", "new_string": "", "path": "other.py"}, "额外参数"),
+])
+def test_multi_edit_never_applies_a_prefix(tmp_path, last, reason):
+    path = tmp_path / "main.py"
+    path.write_bytes(b"old")
+    events = Mock(spec=AgentEvents)
+    edits = [{"old_string": "old", "new_string": "aaa"}, last]
+    result = invoke(tmp_path, events, name="multi_edit", edits=edits)
+    assert reason in result and path.read_bytes() == b"old"
+    if reason in ("未找到", "多处匹配", "不能相同"):
+        assert "第 2 项" in result
+    events.confirm_file_change.assert_not_called()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_multi_edit_rejection_or_conflict_preserves_previous_undo(tmp_path, conflict):
+    changes, state = ChangeManager(tmp_path), TurnState()
+    first = tmp_path / "first.py"
+    changes.apply(changes.prepare(request_path=first.name, target=first, build_content=lambda _: b"a"))
+    path = tmp_path / "main.py"
+    path.write_bytes(b"a b")
+
+    def confirm(change):
+        if conflict:
+            path.write_bytes(b"user edit")
+        return conflict
+
+    events = Mock(spec=AgentEvents)
+    events.confirm_file_change.side_effect = confirm
+    edits = [{"old_string": "a", "new_string": "A"}, {"old_string": "b", "new_string": "B"}]
+    call = ToolCall("batch", "multi_edit", json.dumps({"path": path.name, "edits": edits}))
+    result = asyncio.run(execute_tool_call(
+        call, workspace=tmp_path, events=events, changes=changes, state=state,
+    ))
+    assert "工具执行失败" in result["content"] and not state.verification.has_changes
+    assert path.read_bytes() == (b"user edit" if conflict else b"a b")
+    changes.undo()
+    assert not first.exists()
 
 
 @pytest.mark.parametrize("stdin,terminal,answer,approved", [

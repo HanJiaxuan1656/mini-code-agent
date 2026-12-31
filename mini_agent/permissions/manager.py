@@ -1,5 +1,7 @@
+from collections.abc import Callable
 from pathlib import Path
 
+from mini_agent.permissions.policy import evaluate_permission
 from mini_agent.permissions.schemas import (
     Action,
     Decision,
@@ -7,6 +9,7 @@ from mini_agent.permissions.schemas import (
     PermissionResult,
     ReadScope,
 )
+from mini_agent.tools.exceptions import ToolPermissionError
 
 
 ReadKey = tuple[Path, Path, Path]
@@ -21,6 +24,41 @@ class PermissionManager:
 
     def begin_task(self) -> None:
         self._task_reads.clear()
+
+    def authorize(
+        self,
+        request: PermissionRequest,
+        *,
+        workspace: Path,
+        confirm: Callable[[PermissionRequest, PermissionResult], ReadScope | None],
+    ) -> Path | None:
+        """统一处理自动决策和单文件读取审批。写入和执行另有专门的审批流程。"""
+        result = evaluate_permission(request, workspace=workspace)
+        if result.decision == Decision.DENY:
+            raise ToolPermissionError(result.reason)
+        if result.decision == Decision.ALLOW:
+            return result.target
+        if (
+            result.decision != Decision.ASK
+            or request.action != Action.READ
+            or result.target is None
+        ):
+            raise ToolPermissionError("无法确认本次读取权限。")
+
+        if self.is_approved(request, result, workspace=workspace):
+            return result.target
+
+        scope = confirm(request, result)
+        if not isinstance(scope, ReadScope):
+            raise ToolPermissionError("用户未授权本次操作。")
+
+        # 只有授权期间目标和权限都未发生变化，才能保存这次授权。
+        checked = evaluate_permission(request, workspace=workspace)
+        if checked != result:
+            raise ToolPermissionError("授权期间目标或权限发生变化，请重新请求。")
+
+        self.remember(request, checked, scope, workspace=workspace)
+        return checked.target
 
     @staticmethod
     def _read_key(

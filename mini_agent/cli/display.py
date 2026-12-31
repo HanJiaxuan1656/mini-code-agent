@@ -1,3 +1,4 @@
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import perf_counter
@@ -746,11 +747,26 @@ class TurnDisplay(AgentEvents):
     def on_todo_progress(
         self, items: tuple[TodoItem, ...], check: CompletionCheck,
     ) -> None:
-        done = len(items) - len(check.pending) - len(check.blocked)
+        # 进度按清单本身计数；撤销测试证据不等于撤销已经做过的工作。
+        counts = Counter(item.status for item in items)
+        success = check.can_report_success
         self.console.print(
-            f"  任务进度 {done}/{len(items)} · 待处理 {len(check.pending)} · 已阻塞 {len(check.blocked)}",
-            style="green" if check.satisfied else "cyan",
+            f"  任务进度 {counts[TodoStatus.COMPLETED]}/{len(items)} · 待处理 {counts[TodoStatus.PENDING]}"
+            f" · 进行中 {counts[TodoStatus.IN_PROGRESS]} · 已阻塞 {counts[TodoStatus.BLOCKED]}",
+            style="green" if success else "cyan",
         )
+        if check.warnings:
+            self.console.print(Text(f"  {check.warning_text}", style="yellow"))
+        elif check.test_status:
+            detail = " ".join(check.verification_issues) or check.test_status
+            self.console.print(Text(f"  验证状态 {detail}"))
+        if not check.should_continue:
+            verdict = f"  清单验收 {check.outcome}"
+            if not (check.warnings and check.satisfied):
+                verdict += f" · 已验收 {len(check.accepted_ids)}/{len(items)}"
+            self.console.print(
+                verdict, style="green" if success else "yellow",
+            )
         labels = {
             TodoStatus.PENDING: "待处理",
             TodoStatus.IN_PROGRESS: "进行中",
@@ -762,13 +778,11 @@ class TurnDisplay(AgentEvents):
             self.console.print(Text(f"    #{item.id} {labels[item.status]}  {_brief(item.content)}"))
         if len(items) > len(visible):
             self.console.print(f"    另有 {len(items) - len(visible)} 项", style="dim")
-        # 待处理和进行中已显示在清单中，只补充阻塞与验证原因。
-        issues = (*check.blocked, *check.verification_issues)
-        for issue in issues if self.verbose else issues[:3]:
+        for issue in check.blocked if self.verbose else check.blocked[:3]:
             self.console.print(Text(f"    {_brief(issue)}", style="yellow"))
 
     def on_completion_reminder(self) -> None:
-        self.console.print("  清单仍有待处理项，正在提醒模型核对。", style="yellow")
+        self.console.print("  清单或验证尚未完成，正在提醒模型核对。", style="yellow")
 
     def print_summary(self) -> None:
         """展示整轮任务的最终统计。"""

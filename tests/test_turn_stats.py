@@ -75,9 +75,62 @@ def test_progress_only_explains_blockers_and_stale_verification():
     check = check_completion(state)
     view.on_todo_progress(state.todos.list_items(), check)
     text = stream.getvalue()
+    assert "任务进度 1/4 · 待处理 1 · 进行中 1 · 已阻塞 1" in text
+    assert "验证状态" in text and check.outcome == "尚未完成"
     assert "缺少配置" in text and "最新版本尚未验证" in text
     assert "仍在进行中" not in text and "尚未开始" not in text
     assert "尚未开始" in check.reminder()
+
+
+def test_unrequired_test_failure_warns_without_undoing_progress():
+    state = TurnState()
+    state.todos.create([TodoDraft("运费", "说明失败原因", VerificationRequirement.NONE)])
+    state.todos.update([TodoUpdate(1, TodoStatus.IN_PROGRESS)])
+    state.todos.update([TodoUpdate(1, TodoStatus.COMPLETED)])
+    assert not check_completion(state).warnings
+    state.verification.record_test(ExecutionResult(1, "", "", False, 0.1))
+    check = check_completion(state)
+    assert check.satisfied and not check.should_continue and check.accepted_ids == (1,)
+    assert not check.can_report_success and "全部完成" not in check.outcome
+    assert "当前版本测试未通过" in check.summary(state)
+    stream = StringIO()
+    view = TurnDisplay(Console(file=stream, width=160), SessionUsage(), verbose=False)
+    view.on_todo_progress(state.todos.list_items(), check)
+    text = stream.getvalue()
+    assert "任务进度 1/1" in text and "当前版本测试未通过" in text
+    assert "全部完成" not in text and "已验收 1/1" not in text
+    state.verification.record_change()
+    assert not check_completion(state).warnings
+    assert "最新版本尚未验证" in check_completion(state).test_status
+
+
+def test_document_write_invalidates_tests_not_seven_checkmarks():
+    state = TurnState()
+    state.todos.create([TodoDraft(f"修复 {i}", "通过", VerificationRequirement.TESTS)
+                        for i in range(7)] + [TodoDraft("更新 README", "文档已更新")])
+    state.todos.update([TodoUpdate(1, TodoStatus.IN_PROGRESS)])
+    for i in range(1, 8):
+        state.todos.update([TodoUpdate(i, TodoStatus.COMPLETED), TodoUpdate(i + 1, TodoStatus.IN_PROGRESS)])
+    passed = ExecutionResult(0, "", "", False, 1)
+    state.verification.record_test(passed)
+    state.verification.record_change()
+    stale = check_completion(state)
+    assert stale.accepted_ids == () and len(stale.pending) == 1
+    assert len(stale.verification_issues) == 1
+    stream = StringIO()
+    view = TurnDisplay(Console(file=stream, width=180), SessionUsage(), verbose=True)
+    view.on_todo_progress(state.todos.list_items(), stale)
+    state.todos.update([TodoUpdate(8, TodoStatus.COMPLETED)])
+    unverified = check_completion(state)
+    assert not unverified.pending and unverified.should_continue and not unverified.satisfied
+    assert "最新版本尚未验证" in unverified.reminder()
+    state.verification.record_test(passed)
+    final = check_completion(state)
+    view.on_todo_progress(state.todos.list_items(), final)
+    text = stream.getvalue()
+    assert "任务进度 7/8" in text and text.count("最新版本尚未验证") == 1
+    assert "任务进度 8/8" in text and "当前版本测试通过" in text and "全部完成" in text
+    assert final.satisfied and len(final.accepted_ids) == 8
 
 
 @pytest.mark.parametrize("line,code,reported", [

@@ -17,7 +17,6 @@ from mini_agent.permissions.schemas import (
     Action,
     Decision,
     PermissionRequest,
-    ReadScope,
 )
 from mini_agent.tools.context import ToolContext
 from mini_agent.tools.definitions import TOOL_REGISTRY
@@ -27,44 +26,6 @@ from mini_agent.tools.exceptions import (
 )
 from mini_agent.tools.file_change import FileChangeTool
 from mini_agent.tools.run_tests import RunTestsTool
-
-
-def _authorize(
-    request: PermissionRequest,
-    *,
-    workspace: Path,
-    events: AgentEvents,
-    permissions: PermissionManager,
-) -> Path | None:
-    """统一处理权限决策，返回获得授权的目标路径。"""
-
-    result = evaluate_permission(request, workspace=workspace)
-    if result.decision == Decision.DENY:
-        raise ToolPermissionError(result.reason)
-    if result.decision == Decision.ALLOW:
-        return result.target
-
-    if (
-        result.decision != Decision.ASK
-        or request.action != Action.READ
-        or result.target is None
-    ):
-        raise ToolPermissionError("无法确认本次读取权限。")
-
-    if permissions.is_approved(request, result, workspace=workspace):
-        return result.target
-
-    scope = events.confirm_permission(request, result)
-    if not isinstance(scope, ReadScope):
-        raise ToolPermissionError("用户未授权本次操作。")
-
-    # 只有授权期间目标和权限都未发生变化，才能保存这次授权。
-    checked = evaluate_permission(request, workspace=workspace)
-    if checked != result:
-        raise ToolPermissionError("授权期间目标或权限发生变化，请重新请求。")
-
-    permissions.remember(request, checked, scope, workspace=workspace)
-    return checked.target
 
 
 def _prepare_write_target(
@@ -104,11 +65,8 @@ def _prepare_write_target(
         for_write_preview=True,
     )
 
-    read_target = _authorize(
-        read_request,
-        workspace=workspace,
-        events=events,
-        permissions=permissions,
+    read_target = permissions.authorize(
+        read_request, workspace=workspace, confirm=events.confirm_permission,
     )
 
     if read_target != result.target:
@@ -195,6 +153,8 @@ async def execute_tool_call(
 
         # 第三步：任务限制只能收紧权限，通过后仍要走原有审批流程。
         hooks.check(request.action)
+        for action in tool.additional_actions:
+            hooks.check(action)
 
         plan = None
         write_target_existed = None
@@ -221,11 +181,8 @@ async def execute_tool_call(
             )
 
         else:
-            target = _authorize(
-                request,
-                workspace=workspace,
-                events=events,
-                permissions=permissions,
+            target = permissions.authorize(
+                request, workspace=workspace, confirm=events.confirm_permission,
             )
 
         # 第四步：初步检查通过后通知 CLI。文件写入仍需在工具内确认 Diff。

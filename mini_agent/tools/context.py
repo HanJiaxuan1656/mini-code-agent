@@ -28,7 +28,7 @@ class ToolContext:
     # 权限模块检查并批准的实际操作目标。
     #
     # 对于 read_file，它是需要读取的文件。
-    # 对于 list_directory、glob 和 grep，它是起始目录。
+    # 对于 list_directory、glob 是起始目录；grep 也可直接指定文件。
     #
     # 后续可能存在不需要文件路径的工具，
     # 因此类型允许为 None。

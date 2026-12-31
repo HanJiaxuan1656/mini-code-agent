@@ -6,6 +6,7 @@ from mini_agent.tools.edit_file import EditFileTool
 from mini_agent.tools.glob import GlobTool
 from mini_agent.tools.grep import GrepTool
 from mini_agent.tools.list_directory import ListDirectoryTool
+from mini_agent.tools.multi_edit import MultiEditTool
 from mini_agent.tools.read_file import ReadFileTool
 from mini_agent.tools.registry import ToolRegistry
 from mini_agent.tools.run_tests import RunTestsTool
@@ -25,6 +26,7 @@ TOOL_REGISTRY: Final = ToolRegistry(
     GrepTool,
     WriteFileTool,
     EditFileTool,
+    MultiEditTool,
     RunTestsTool,
     TodoCreateTool,
     TodoUpdateTool,

@@ -50,6 +50,19 @@ class VerificationState:
         return self.verified_version == self.change_version
 
     @property
+    def test_status(self) -> str:
+        """本轮只有一份测试证据，供清单验收和终端展示共用。"""
+        if self.is_verified:
+            return "当前版本测试通过。"
+        if self.test_declined:
+            return "未获测试执行授权，尚未验证通过。"
+        if self.last_test_version is None:
+            return "本轮尚未运行测试。"
+        if self.last_test_version != self.change_version:
+            return "最近一次测试后又有修改，最新版本尚未验证。"
+        return "当前版本的最近一次测试未通过。"
+
+    @property
     def needs_verification(self) -> bool:
         """本轮发生过修改，且最新版本尚未验证通过。"""
 

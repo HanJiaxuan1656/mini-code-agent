@@ -15,6 +15,7 @@ from mini_agent.execution.schemas import ExecutionResult
 from mini_agent.llm.schemas import ToolCall
 from mini_agent.permissions.policy import evaluate_permission
 from mini_agent.permissions.schemas import Action, Decision, PermissionRequest
+from mini_agent.tools.definitions import TOOL_DEFINITIONS
 
 
 def test_atomic_create_and_update():
@@ -47,6 +48,25 @@ def test_atomic_create_and_update():
     assert manager.list_items()[1].blocked_reason is None
 
 
+def test_unavailable_work_can_be_blocked_before_start_or_after_correction():
+    state = TurnState()
+    state.todos.create([TodoDraft("文档", "已写入"), TodoDraft("清理", "文件已删除")])
+    with pytest.raises(TodoError, match="阻塞原因"):
+        state.todos.update([TodoUpdate(2, TodoStatus.BLOCKED)])
+    state.todos.update([TodoUpdate(1, TodoStatus.IN_PROGRESS), TodoUpdate(2, TodoStatus.BLOCKED, "无删除工具")])
+    assert check_completion(state).should_continue
+    state.todos.update([TodoUpdate(1, TodoStatus.COMPLETED)])
+    check = check_completion(state)
+    assert not check.satisfied and not check.should_continue and check.outcome == "部分完成"
+    assert check.accepted_ids == (1,) and "无删除工具" in check.summary(state)
+    assert "无删除工具" not in check.reminder()
+    state.todos.update([TodoUpdate(1, TodoStatus.BLOCKED, "等待确认")])
+    blocked = check_completion(state)
+    assert not blocked.should_continue and blocked.outcome == "尚未完成"
+    with pytest.raises(TodoError, match="不能从"):
+        state.todos.update([TodoUpdate(1, TodoStatus.COMPLETED)])
+
+
 def test_todo_tool_schema_and_read_only_policy(tmp_path):
     state = TurnState()
 
@@ -59,6 +79,9 @@ def test_todo_tool_schema_and_read_only_policy(tmp_path):
         return message["content"]
 
     draft = dict(content="验证", completion_criteria="测试通过", verification="tests")
+    missing = dict(content="分析", completion_criteria="说明原因")
+    assert "缺少必填参数：items.1.verification" in invoke("todo_create", items=[draft, missing])
+    assert state.todos.list_items() == ()
     assert "工具执行失败" in invoke("todo_create", items=[dict(draft, id=1)])
     assert "工具执行失败" in invoke("todo_create", items=[dict(draft, verification="fake")])
     assert "工具执行失败" in invoke("todo_create", items=[draft] * 21)
@@ -73,6 +96,14 @@ def test_todo_tool_schema_and_read_only_policy(tmp_path):
     assert json.loads(invoke("todo_list")) == [*updated, created[1]]
     request = PermissionRequest(Action.TODO, path="test.py")
     assert evaluate_permission(request, workspace=tmp_path).decision == Decision.DENY
+
+
+def test_todo_schema_requires_explicit_verification():
+    schema = next(tool["function"]["parameters"] for tool in TOOL_DEFINITIONS
+                  if tool["function"]["name"] == "todo_create")
+    item = schema["$defs"]["TodoCreateInput"]
+    assert "verification" in item["required"]
+    assert "default" not in item["properties"]["verification"]
 
 
 @pytest.mark.parametrize("requirement", ["none", "tests", "change_and_tests"])
@@ -94,4 +125,7 @@ def test_completed_todo_rechecked_after_every_change(requirement):
     for code, timeout in [(1, False), (5, False), (None, True)]:
         state.verification.record_test(passed)
         state.verification.record_test(ExecutionResult(code, "passed", "", timeout, 0.2))
-        assert check_completion(state).satisfied == (requirement == "none")
+        check = check_completion(state)
+        assert check.satisfied == (requirement == "none")
+        assert bool(check.warnings) == (requirement == "none")
+        assert check.should_continue == (requirement != "none")

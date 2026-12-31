@@ -74,7 +74,8 @@ def test_ctrl_c_mid_batch_keeps_write_and_undo(tmp_path, monkeypatch):
     monkeypatch.setattr(TurnDisplay, "confirm_execution", confirm)
     approve = run_session(client, tmp_path, monkeypatch, "修改并验证", "/undo", "继续")
     assert len(client.requests) == 3
-    batch, write, test, later, notice, undo, user = client.requests[-1][3:]
+    assert client.requests[-1][0]["role"] == "system"
+    batch, write, test, later, notice, undo, user = client.requests[-1][4:]
     assert [c["id"] for c in batch["tool_calls"]] == ["write", "test", "later"]
     assert [m["tool_call_id"] for m in (write, test, later)] == ["write", "test", "later"]
     assert "已成功修改" in write["content"]

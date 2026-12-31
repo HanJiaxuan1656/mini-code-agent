@@ -78,7 +78,8 @@ def build_test_plan(workspace: Path) -> ExecutionPlan:
         sys.executable,
         "-m",
         "pytest",
-        "-q",
+        # -q 会叠加项目 addopts 中的 -q 并隐藏计数。直接指定同等的绝对级别。
+        "--verbosity=-1",
         "--tb=short",
         ".",
     )

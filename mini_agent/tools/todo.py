@@ -43,12 +43,11 @@ class TodoCreateInput(BaseModel):
         description="判断该任务已经完成的具体条件。",
     )
     verification: VerificationRequirement = Field(
-        default=VerificationRequirement.NONE,
         strict=False,
         description=(
-            "仅检查当前版本的测试是否通过时选 tests。"
-            "要求本轮修改文件且修改后测试通过时选 change_and_tests。"
-            "无测试要求时选 none。创建后不可更改。"
+            "逐项必填，创建后不可更改。要求当前版本测试通过选 tests，"
+            "还要求本轮修改文件并在修改后通过测试选 change_and_tests。"
+            "仅当验收无需测试通过时选 none，例如只复现失败或分析原因。"
         ),
     )
 
@@ -124,10 +123,10 @@ class TodoCreateTool(TodoTool):
 
     description: ClassVar[str] = (
         "为当前多步骤任务批量创建待办事项。"
-        "按目标和验收条件拆分，保留用户指定的约束，避免绑定未确定的实现细节。"
+        "用户要求计划时先列清单再写入。按可独立验收的目标拆分，例如更新文档与清理文件分开。"
         "简单任务无需创建清单。"
         "任务 ID 由程序分配，默认状态为 pending。"
-        "按用户要求声明 verification，更新状态时以实际执行结果为准。"
+        "每项都要声明 verification，验收条件要求测试通过时禁止选 none。"
         "不要重复创建已有任务。"
     )
 
@@ -167,8 +166,8 @@ class TodoUpdateTool(TodoTool):
         "开始处理时将 pending 或 blocked 更新为 in_progress。"
         "满足完成条件后才能将 in_progress 更新为 completed。"
         "需要重新处理时可将 completed 更新为 in_progress。"
-        "遇到无法继续的情况，将 in_progress 更新为 blocked，"
-        "并提供 blocked_reason。"
+        "缺少工具、授权或必要信息时标为 blocked 并提供 blocked_reason，"
+        "可直接从 pending、in_progress 或误勾选的 completed 转入。"
         "同一时间最多一个任务处于进行中。"
         "开始工作前及时更新，禁止 pending 直达 completed 或事后集中补录。"
         "优先批量完成上一项并开始下一项，可同批调用不依赖结果的工具。"

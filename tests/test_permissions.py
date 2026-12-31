@@ -123,7 +123,8 @@ def test_directory_alias_checks_real_target(tmp_path, destination, reason):
         read_file("docs/note.md", workspace=workspace)
 
 
-def test_swapped_target_requires_new_approval(tmp_path, monkeypatch):
+@pytest.mark.parametrize("tool", ["read_file", "grep"])
+def test_swapped_target_requires_new_approval(tmp_path, monkeypatch, tool):
     """两个目标都属于 ASK。只比较决策会漏掉路径变化，旧授权不能继续使用。"""
     first, second = tmp_path / "first", tmp_path / "second"
     for folder in (first, second):
@@ -145,12 +146,17 @@ def test_swapped_target_requires_new_approval(tmp_path, monkeypatch):
     events = Mock(spec=AgentEvents)
     events.confirm_permission.side_effect = switch_directory
     execute = Mock()
-    monkeypatch.setattr(ReadFileTool, "execute", execute)
-    call = ToolCall("swap", "read_file", '{"path":"current/config.yaml"}')
+    if tool == "read_file":
+        monkeypatch.setattr(ReadFileTool, "execute", execute)
+        call = ToolCall("swap", tool, '{"path":"current/config.yaml"}')
+    else:
+        monkeypatch.setattr("mini_agent.tools.grep.iter_checked_lines", execute)
+        call = ToolCall("swap", tool, '{"path":"current/config.yaml","pattern":"second"}')
     message = asyncio.run(execute_tool_call(call, workspace=tmp_path, events=events))
     assert "授权期间目标或权限发生变化" in message["content"]
     events.confirm_permission.assert_called_once()
-    events.on_tool_started.assert_not_called()
+    if tool == "read_file":
+        events.on_tool_started.assert_not_called()
     execute.assert_not_called()
 
 

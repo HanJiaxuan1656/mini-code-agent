@@ -8,7 +8,7 @@ from openai.types.chat import ChatCompletionMessageParam
 from mini_agent.agent.completion import check_completion
 from mini_agent.agent.events import AgentEvents
 from mini_agent.agent.hooks import ToolHooks
-from mini_agent.agent.messages import build_assistant_message
+from mini_agent.agent.messages import build_assistant_message, build_request_messages
 from mini_agent.agent.state import TurnState
 from mini_agent.agent.tool_executor import execute_tool_call
 from mini_agent.llm.client import LLMClient
@@ -105,14 +105,15 @@ async def run_agent(
 
     check = check_completion(state)
     reminded = False
+    warning_sent = False
     reminder: str | None = None
     for step in range(1, max_steps + 1):
         # 同步工具结束时可能已有待处理的 Ctrl+C，先交还事件循环。
         await asyncio.sleep(0)
-        # 提醒只影响下一次请求，不能冒充用户指令留在会话历史里。
+        # 普通对话不注入工作区规则，验收提醒只影响下一次模型请求。
         request_messages = messages
-        if reminder is not None:
-            request_messages = [{"role": "system", "content": reminder}, *messages]
+        if workspace is not None:
+            request_messages = build_request_messages(messages, reminder=reminder)
             reminder = None
 
         # 等待网络响应之前，先通知 CLI。
@@ -124,13 +125,18 @@ async def run_agent(
                 messages=request_messages,
                 enable_tools=workspace is not None,
                 # 本步调用执行之前，清单状态不会随文本片段变化。
-                on_text=events.on_text if check.satisfied else None,
+                on_text=events.on_text if check.can_report_success else None,
             )
 
-            if not check.satisfied:
+            if not check.can_report_success:
                 if result.tool_calls:
                     # 保留工具请求和 ID，舍弃有可能提前宣告完成的旁白。
                     result = replace(result, content="")
+                elif check.satisfied:
+                    # 仅有警告时保留分析正文，先展示实际结果，历史与终端一致。
+                    if result.content.strip():
+                        result = replace(result, content=f"{check.warning_text}\n\n{result.content}")
+                        events.on_text(result.content)
                 elif check.should_continue and not reminded and step + 1 < max_steps:
                     # 下一步必须还能执行工具，且至少留一步给最终回答。
                     reminder = check.reminder()
@@ -205,6 +211,10 @@ async def run_agent(
             check = check_completion(state)
             if items and (items != previous_items or check != previous_check):
                 events.on_todo_progress(items, check)
+            # 随下一次正常请求提醒一次，不增加决策次数，也不消耗清单未完成时的提醒。
+            if check.warnings and not warning_sent:
+                reminder = check.warning_reminder()
+                warning_sent = True
         except (asyncio.CancelledError, KeyboardInterrupt):
             reason = "interrupted"
             raise
