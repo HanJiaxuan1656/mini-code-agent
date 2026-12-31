@@ -88,7 +88,7 @@ def test_grep_batch_approval(tmp_path, monkeypatch, interactive, answer, allowed
     events = TurnDisplay(Console(file=output, width=200, force_terminal=True, color_system=None), SessionUsage(), verbose=False)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
     prompt = Mock(return_value=answer)
-    monkeypatch.setattr("builtins.input", prompt)
+    monkeypatch.setattr("mini_agent.cli.input.TerminalInput.read_approval", prompt)
     # 记录真实读取，避免只检查最终输出而漏掉提前读取。
     reader = Mock(wraps=grep.iter_checked_lines)
     monkeypatch.setattr(grep, "iter_checked_lines", reader)

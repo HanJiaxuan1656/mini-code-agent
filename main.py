@@ -26,7 +26,7 @@ def parse_args() -> tuple[Path | None, bool]:
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="显示每一步的结束原因、用量、重试次数和模型耗时",
+        help="显示步骤编号、用量、模型耗时及工具成功数，按需显示重试与审批等待",
     )
 
     args = parser.parse_args()
@@ -89,7 +89,11 @@ if __name__ == "__main__":
     # 配置加载成功 → return 0 → sys.exit(0) → 执行成功
     # 配置加载失败 → return 1 → sys.exit(1) → 执行失败
     # 整个会话共用一个事件循环，退出时统一释放资源
-    with asyncio.Runner() as runner:
-        exit_code = main(runner)
+    try:
+        with asyncio.Runner() as runner:
+            exit_code = main(runner)
+    except KeyboardInterrupt:
+        # 二次中断可能落在退出提示或客户端清理阶段。
+        exit_code = 130
 
     sys.exit(exit_code)

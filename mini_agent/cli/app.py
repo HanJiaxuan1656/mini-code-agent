@@ -11,6 +11,7 @@ from mini_agent.cli.display import (
     print_session_usage,
     print_welcome,
 )
+from mini_agent.cli.input import TerminalInput
 from mini_agent.llm.client import LLMClient
 from mini_agent.llm.exceptions import (
     IncompleteResponseError,
@@ -50,6 +51,7 @@ def run_cli(
     )
 
     # 当前会话累计任务数与工具调用次数
+    terminal = TerminalInput(console)
     turns = 0
     tools = ToolStats()
 
@@ -63,16 +65,10 @@ def run_cli(
 
     while True:
         try:
-            # 使用青色提示符区分用户输入
             console.print()
-
-            console.print(
-                "❯ ",
-                style="bold cyan",
-                end="",
-            )
-
-            user_input = input("").strip()
+            user_input = terminal.read_message()
+            # 多行正文及直接粘贴的内容不能触发本地命令。
+            command = "" if terminal.literal or "\n" in user_input else user_input.strip()
 
         except (KeyboardInterrupt, EOFError):
             console.print()
@@ -83,18 +79,18 @@ def run_cli(
             )
             break
 
-        if user_input == "/exit":
+        if command == "/exit":
             console.print(
                 "已退出 Mini Coding Agent。",
                 style="dim",
             )
             break
 
-        if not user_input:
+        if not user_input.strip():
             continue
 
         # 先处理本地命令
-        if user_input == "/usage":
+        if command == "/usage":
             print_session_usage(
                 console,
                 client.usage,
@@ -103,7 +99,7 @@ def run_cli(
             )
             continue
 
-        if user_input == "/undo":
+        if command == "/undo":
             if changes is None:
                 console.print(
                     "  当前未指定工作区，无法撤销文件修改。",
@@ -154,6 +150,7 @@ def run_cli(
             client.usage,
             verbose=verbose,
             tools=tools,
+            terminal=terminal,
         )
 
         error: str | None = None

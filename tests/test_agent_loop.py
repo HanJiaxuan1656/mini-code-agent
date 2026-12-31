@@ -567,7 +567,7 @@ def test_cli_summarizes_each_turn_and_handles_usage_locally(tmp_path, monkeypatc
     out = capsys.readouterr().out
     assert "offline-model" in out and "Agent · 写入需确认" in out
     assert out.index("Read(note.md)") < out.index("执行成功") < out.index("● 已读")
-    assert "read_file 失败" not in out and "[步骤 " not in out
+    assert "read_file 失败" not in out and "步骤 1/" not in out
     assert out.count(" 步 · ") == 2
     assert "2 步 · 1 次工具调用 · 35 Tokens" in out
     assert "1 步 · 5 Tokens" in out
@@ -589,9 +589,10 @@ def test_verbose_shows_steps_tool_failure_and_missing_usage(tmp_path, monkeypatc
         run_cli(runner, client, workspace=tmp_path, verbose=True)
 
     out = capsys.readouterr().out
-    assert "[步骤 1] finish_reason=tool_calls" in out
-    assert "read_file 失败" in out and "执行成功" not in out
-    assert "[步骤 2] finish_reason=stop" in out
+    assert out.index("步骤 1/100") < out.index("read_file 失败") < out.index("工具 0/1")
+    assert out.index("工具 0/1") < out.index("步骤 2/100") < out.index("● 未找到")
+    assert out.index("● 未找到") < out.index("7 Tokens（输入 5 · 输出 2）")
+    assert "执行成功" not in out and "finish_reason=" not in out
     assert out.count(" 步 · ") == 1
     assert "1 次工具调用 · 已知 7 Tokens（1 次请求用量未知）" in out
 
@@ -601,14 +602,16 @@ def test_spinner_stops_on_tool_step_first_text_and_cleanup(capsys):
     spinner = console.status.return_value
     display = TurnDisplay(console, SessionUsage(), verbose=False)
 
-    display.on_step_started(1)
+    display.on_step_started(1, 3)
+    display.on_model_finished()
     display.on_step_finished("tool_calls")
-    display.on_step_started(2)
+    display.on_step_started(2, 3)
     display.on_text("你")
     assert spinner.method_calls == [call.start(), call.stop()] * 2
     display.on_text("好\n第二行")
+    display.on_model_finished()
     display.on_step_finished("stop")
-    display.on_step_started(3)
+    display.on_step_started(3, 3)
     display.close_step()  # 等待时中断，走 finally 清理。
     assert spinner.method_calls == [call.start(), call.stop()] * 3
     # 前缀由 Rich 输出，正文由内置 print 流式输出。

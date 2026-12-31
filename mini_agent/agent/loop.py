@@ -116,89 +116,101 @@ async def run_agent(
             reminder = None
 
         # 等待网络响应之前，先通知 CLI。
-        events.on_step_started(step)
-        result = await _generate_step(
-            client=client,
-            messages=request_messages,
-            enable_tools=workspace is not None,
-            # 本步调用执行之前，清单状态不会随文本片段变化。
-            on_text=events.on_text if check.satisfied else None,
-        )
-
-        if not check.satisfied:
-            if result.tool_calls:
-                # 保留工具请求和 ID，舍弃有可能提前宣告完成的旁白。
-                result = replace(result, content="")
-            elif check.should_continue and not reminded and step + 1 < max_steps:
-                # 下一步必须还能执行工具，且至少留一步给最终回答。
-                reminder = check.reminder()
-                reminded = True
-            else:
-                result = replace(result, content=check.summary(state))
-                events.on_text(result.content)
-
-        # 此时流已经读完，客户端已经记录了本次请求的用量和耗时。
-        events.on_step_finished(result.finish_reason)
-
-        if reminder is not None:
-            events.on_completion_reminder()
-            continue
-
-        if not result.tool_calls:
-            if not result.content.strip():
-                raise IncompleteResponseError("模型未返回有效文本。")
-            messages.append(build_assistant_message(result))
-            return
-
-        if workspace is None:
-            raise IncompleteResponseError(
-                "当前未指定工作区，无法执行工具调用。"
+        events.on_step_started(step, max_steps)
+        reason = "error"
+        try:
+            result = await _generate_step(
+                client=client,
+                messages=request_messages,
+                enable_tools=workspace is not None,
+                # 本步调用执行之前，清单状态不会随文本片段变化。
+                on_text=events.on_text if check.satisfied else None,
             )
 
-        if step == max_steps:
-            # 在记录末步请求之前停止，确保历史中的工具调用都有对应结果。
-            raise MaxStepsExceededError(f"已达到最大步数 {max_steps}，本轮已停止。")
+            if not check.satisfied:
+                if result.tool_calls:
+                    # 保留工具请求和 ID，舍弃有可能提前宣告完成的旁白。
+                    result = replace(result, content="")
+                elif check.should_continue and not reminded and step + 1 < max_steps:
+                    # 下一步必须还能执行工具，且至少留一步给最终回答。
+                    reminder = check.reminder()
+                    reminded = True
+                else:
+                    result = replace(result, content=check.summary(state))
+                    events.on_text(result.content)
 
-        previous_items = state.todos.list_items()
-        batch_start = len(messages)
-        active_id = None
-        try:
-            messages.append(build_assistant_message(result))
-            for call in result.tool_calls:
-                # 文件工具可能全程同步执行，下一项开始前必须允许取消。
-                await asyncio.sleep(0)
-                active_id = call.id
-                tool_message = await execute_tool_call(
-                    call,
-                    workspace=workspace,
-                    events=events,
-                    hooks=hooks,
-                    state=state,
-                    changes=changes,
-                    permissions=permissions,
-                    executor=executor,
+            # 此时流已经读完，客户端已经记录了本次请求的用量和耗时。
+            reason = result.finish_reason
+            events.on_model_finished()
+
+            if reminder is not None:
+                events.on_completion_reminder()
+                continue
+
+            if not result.tool_calls:
+                if not result.content.strip():
+                    raise IncompleteResponseError("模型未返回有效文本。")
+                messages.append(build_assistant_message(result))
+                return
+
+            if workspace is None:
+                raise IncompleteResponseError(
+                    "当前未指定工作区，无法执行工具调用。"
                 )
-                messages.append(tool_message)
-                active_id = None
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            # 同批串行返回，已有结果一定是前缀。只补本批缺失项，不重放工具。
-            if len(messages) > batch_start:
-                completed = len(messages) - batch_start - 1
-                for missing in result.tool_calls[completed:]:
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": missing.id,
-                        "content": (
-                            "调用中断，无法确认最终结果。继续前请核对实际状态，勿盲目重复操作。"
-                            if missing.id == active_id
-                            else "本轮已中断，此调用未执行。"
-                        ),
-                    })
-            raise
 
-        # 同批更新只展示一次，后续写入也可能让已通过的验证失效。
-        items = state.todos.list_items()
-        previous_check = check
-        check = check_completion(state)
-        if items and (items != previous_items or check != previous_check):
-            events.on_todo_progress(items, check)
+            if step == max_steps:
+                # 在记录末步请求之前停止，确保历史中的工具调用都有对应结果。
+                raise MaxStepsExceededError(f"已达到最大步数 {max_steps}，本轮已停止。")
+
+            previous_items = state.todos.list_items()
+            batch_start = len(messages)
+            active_id = None
+            try:
+                messages.append(build_assistant_message(result))
+                for call in result.tool_calls:
+                    # 文件工具可能全程同步执行，下一项开始前必须允许取消。
+                    await asyncio.sleep(0)
+                    active_id = call.id
+                    tool_message = await execute_tool_call(
+                        call,
+                        workspace=workspace,
+                        events=events,
+                        hooks=hooks,
+                        state=state,
+                        changes=changes,
+                        permissions=permissions,
+                        executor=executor,
+                    )
+                    messages.append(tool_message)
+                    active_id = None
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                # 同批串行返回，已有结果一定是前缀。只补本批缺失项，不重放工具。
+                if len(messages) > batch_start:
+                    completed = len(messages) - batch_start - 1
+                    for missing in result.tool_calls[completed:]:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": missing.id,
+                            "content": (
+                                "调用中断，无法确认最终结果。继续前请核对实际状态，勿盲目重复操作。"
+                                if missing.id == active_id
+                                else "本轮已中断，此调用未执行。"
+                            ),
+                        })
+                raise
+
+            # 同批更新只展示一次，后续写入也可能让已通过的验证失效。
+            items = state.todos.list_items()
+            previous_check = check
+            check = check_completion(state)
+            if items and (items != previous_items or check != previous_check):
+                events.on_todo_progress(items, check)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            reason = "interrupted"
+            raise
+        except Exception:
+            reason = "error"
+            raise
+        finally:
+            # 正常返回、继续下一步或中断时，都在本步最后一次性汇总。
+            events.on_step_finished(reason)

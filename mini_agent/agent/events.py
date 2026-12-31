@@ -14,14 +14,17 @@ from mini_agent.permissions.schemas import (
 class AgentEvents:
     """Agent 提供的通知接口。调用方按需重写方法。"""
 
-    def on_step_started(self, step: int) -> None:
+    def on_step_started(self, step: int, max_steps: int) -> None:
         pass
 
     def on_text(self, text: str) -> None:
         pass
 
+    def on_model_finished(self) -> None:
+        """模型输出结束，此时本步工具可能还没有执行。"""
+
     def on_step_finished(self, finish_reason: str) -> None:
-        pass
+        """本步结束，包括工具、清单检查以及异常收尾。"""
 
     def on_todo_progress(
         self, items: tuple[TodoItem, ...], check: CompletionCheck,

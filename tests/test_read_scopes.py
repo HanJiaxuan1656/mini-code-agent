@@ -24,7 +24,7 @@ def terminal(tmp_path, monkeypatch):
     display = TurnDisplay(console, SessionUsage(), verbose=False)
     monkeypatch.setattr(sys, "stdin", Mock(isatty=lambda: True))
     prompt = Mock()
-    monkeypatch.setattr("builtins.input", prompt)
+    monkeypatch.setattr("mini_agent.cli.input.TerminalInput.read_approval", prompt)
     permissions = PermissionManager()
     changes = ChangeManager(tmp_path)
 

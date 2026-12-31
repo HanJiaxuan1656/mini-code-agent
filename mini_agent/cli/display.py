@@ -13,6 +13,7 @@ from mini_agent.agent.completion import CompletionCheck
 from mini_agent.agent.events import AgentEvents
 from mini_agent.agent.todo import TodoItem, TodoStatus
 from mini_agent.changes.manager import FileChange
+from mini_agent.cli.input import TerminalInput
 from mini_agent.execution.schemas import ExecutionPlan, ExecutionResult, pytest_summary
 from mini_agent.llm.usage import SessionUsage
 from mini_agent.permissions.schemas import (
@@ -96,6 +97,7 @@ def print_welcome(
 
     console.print()
 
+    console.print("  Enter 提交 · Alt+Enter 换行 · /paste 多行模式（Ctrl+D 提交）", style="dim")
     commands = "  /usage 查看用量    /exit 退出"
 
     if workspace is not None:
@@ -203,6 +205,7 @@ class TurnDisplay(AgentEvents):
         *,
         verbose: bool,
         tools: ToolStats | None = None,
+        terminal: TerminalInput | None = None,
     ):
         self.console = console
         self.stats = stats
@@ -214,8 +217,10 @@ class TurnDisplay(AgentEvents):
         self.before_step = self.before_turn
 
         self.step = 0
+        self.terminal = terminal or TerminalInput(console)
         self.tools = tools if tools is not None else ToolStats()
         self.before_tools = replace(self.tools)
+        self.step_tools = self.before_tools
 
         # 管理等待动画和当前步骤的文本输出状态
         self.status: Status | None = None
@@ -225,14 +230,17 @@ class TurnDisplay(AgentEvents):
     def tool_count(self) -> int:
         return self.tools.finished - self.before_tools.finished
 
-    def on_step_started(self, step: int) -> None:
+    def on_step_started(self, step: int, max_steps: int) -> None:
         """每次模型决策开始时展示等待动画。"""
 
         self.step = step
         self.before_step = replace(self.stats)
+        self.step_tools = replace(self.tools)
 
-        # 在不同模型步骤之间增加间距
         self.console.print()
+        if self.verbose:
+            self.console.rule(Text(f"步骤 {step}/{max_steps}", style="bold cyan"),
+                              align="left", style="dim cyan")
 
         if (
             self.console.is_terminal
@@ -290,36 +298,44 @@ class TurnDisplay(AgentEvents):
             print()
             self.has_text = False
 
-    def on_step_finished(
-        self,
-        finish_reason: str,
-    ) -> None:
-        """模型决策结束，详细模式下展示步骤统计。"""
-
+    def on_model_finished(self) -> None:
+        # 工具审批前先停止动画，并结束流式文本行。
         self.close_step()
 
+    def on_step_finished(self, finish_reason: str) -> None:
+        """工具和清单展示完毕后，按本步快照计算增量。"""
+
+        self.close_step()
         if not self.verbose:
             return
 
-        before = self.before_step
-        now = self.stats
+        before, now = self.before_step, self.stats
+        tokens = _tokens(before, now)
+        if now.request_count - before.request_count > now.unknown_usage_count - before.unknown_usage_count:
+            tokens += (f"（输入 {now.input_tokens - before.input_tokens:,} · "
+                       f"输出 {now.output_tokens - before.output_tokens:,}）")
 
-        # 计算当前步骤的消耗
-        input_tokens = now.input_tokens - before.input_tokens
-        output_tokens = now.output_tokens - before.output_tokens
+        parts = [tokens, f"模型 {now.total_duration - before.total_duration:.2f}s"]
+        count = self.tools.finished - self.step_tools.finished
+        failed = self.tools.failed - self.step_tools.failed
+        if count:
+            parts.append(f"工具 {count - failed}/{count}")
+        if failed:
+            parts.append(f"失败 {failed} 次")
+
+        waiting = self.tools.waiting - self.step_tools.waiting
+        if waiting >= 0.01:
+            parts.append(f"审批等待 {waiting:.2f}s")
         retries = now.retry_count - before.retry_count
+        if retries:
+            parts.append(f"重试 {retries} 次")
+        if finish_reason not in {"stop", "tool_calls"}:
+            parts.append({"interrupted": "已中断", "error": "异常结束"}.get(
+                finish_reason, f"finish_reason={_brief(finish_reason)}",
+            ))
 
-        self.console.print(
-            f"  [步骤 {self.step}] "
-            f"finish_reason={finish_reason} · "
-            f"已知输入 {input_tokens:,} · "
-            f"已知输出 {output_tokens:,} · "
-            f"{_tokens(before, now)} · "
-            f"重试 {retries} 次 · "
-            f"{now.last_duration:.2f}s",
-            style="dim",
-            markup=False,
-        )
+        warning = failed or finish_reason not in {"stop", "tool_calls"}
+        self.console.print(Text("  " + " · ".join(parts), style="yellow" if warning else "dim"))
 
     def _confirm_new_file_preview(
         self,
@@ -428,11 +444,11 @@ class TurnDisplay(AgentEvents):
 
         return self._ask_folded_change("应用全部修改")
 
-    def _approval_input(self) -> str:
+    def _approval_input(self, extra: str = "") -> str:
         # 只计入阻塞等待审批输入的时间，查看完整 Diff 后的再次确认也累计。
         started = perf_counter()
         try:
-            return input("").strip().lower()
+            return self.terminal.read_approval(extra).strip().lower()
         finally:
             self.tools.waiting += perf_counter() - started
 
@@ -453,11 +469,10 @@ class TurnDisplay(AgentEvents):
             "  请选择 [y/v/N]：",
             style="bold yellow",
             markup=False,
-            end="",
         )
 
         try:
-            answer = self._approval_input()
+            answer = self._approval_input("v")
 
         except EOFError:
             self.console.print()
@@ -505,10 +520,10 @@ class TurnDisplay(AgentEvents):
             markup=False,
         )
         self.console.print(
-            "  请选择 [y/t/s/N]：", style="bold yellow", markup=False, end="",
+            "  请选择 [y/t/s/N]：", style="bold yellow", markup=False,
         )
         try:
-            answer = self._approval_input()
+            answer = self._approval_input("ts")
         except EOFError:
             self.console.print()
             return None
@@ -595,7 +610,6 @@ class TurnDisplay(AgentEvents):
             "  是否应用以上修改？[y/N] ",
             style="bold yellow",
             markup=False,
-            end="",
         )
 
         try:
@@ -666,7 +680,7 @@ class TurnDisplay(AgentEvents):
             style="yellow",
         )
         self.console.print(
-            "  允许本次执行？[y/N] ", style="bold yellow", markup=False, end="",
+            "  允许本次执行？[y/N] ", style="bold yellow", markup=False,
         )
         try:
             return self._approval_input() in {"y", "yes"}

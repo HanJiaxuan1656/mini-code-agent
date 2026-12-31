@@ -102,7 +102,7 @@ def test_execution_prompt_and_failure_summary(tmp_path, monkeypatch, stdin, term
     events = TurnDisplay(console, SessionUsage(), verbose=False)
     monkeypatch.setattr(sys, "stdin", Mock(isatty=lambda: stdin))
     prompt = Mock(side_effect=[answer])
-    monkeypatch.setattr("builtins.input", prompt)
+    monkeypatch.setattr("mini_agent.cli.input.TerminalInput.read_approval", prompt)
     executor = AsyncMock()
     executor.run.return_value = ExecutionResult(1, "failed", "error", False, 0.1)
     content = invoke(tmp_path, executor, events)

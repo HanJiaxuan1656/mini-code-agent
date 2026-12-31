@@ -124,7 +124,7 @@ def test_terminal_requires_visible_diff_and_explicit_yes(
     display = TurnDisplay(console, SessionUsage(), verbose=False)
     monkeypatch.setattr(sys, "stdin", Mock(isatty=lambda: stdin))
     prompt = Mock(return_value=answer)
-    monkeypatch.setattr("builtins.input", prompt)
+    monkeypatch.setattr("mini_agent.cli.input.TerminalInput.read_approval", prompt)
     content = "[red]demo[/red]\x1b[2J"
     invoke(tmp_path, display, content=content)
     assert (tmp_path / "main.py").exists() == approved
@@ -147,14 +147,14 @@ def test_nested_preview_and_approval_wait(tmp_path, monkeypatch, answer):
     display = TurnDisplay(console, SessionUsage(), verbose=False)
     monkeypatch.setattr(sys, "stdin", Mock(isatty=lambda: True))
 
-    def confirm(prompt):
+    def confirm(self, extra):
         assert not (tmp_path / "src").exists()
         assert "将同时创建以下目录" in output.getvalue()
         assert "+ 'src'" in output.getvalue() and "+ 'src/pkg'" in output.getvalue()
         now[0] += 60
         return answer
 
-    monkeypatch.setattr("builtins.input", confirm)
+    monkeypatch.setattr("mini_agent.cli.input.TerminalInput.read_approval", confirm)
     invoke(tmp_path, display, path="src/pkg/main.py", content="pass")
     assert (tmp_path / "src").exists() == (answer == "y")
     assert display.tools.waiting == 60 and display.tools.execution == 2

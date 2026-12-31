@@ -78,7 +78,7 @@ def test_terminal_approval(tmp_path, monkeypatch, interactive, answer, approved)
     display = TurnDisplay(Console(file=output, width=200, force_terminal=True, color_system=None), SessionUsage(), verbose=False)
     monkeypatch.setattr(sys.stdin, "isatty", lambda: interactive)
     prompt = Mock(side_effect=[answer])
-    monkeypatch.setattr("builtins.input", prompt)
+    monkeypatch.setattr("mini_agent.cli.input.TerminalInput.read_approval", prompt)
 
     message = asyncio.run(execute_tool_call(ASK_CALL, workspace=tmp_path, events=display))
     assert message["tool_call_id"] == ASK_CALL.id
